@@ -1,9 +1,16 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 import employee1 from './assets/employee1_top.png'
 import employee2 from './assets/employee2_main.png'
 import employee3 from './assets/employee3_left.png'
+import talentScoutLogo from './assets/talentscout-logo.png'
+import {
+  buildSearchPlan,
+  getProfileKey,
+  isLinkedInProfileUrl,
+  rankProfiles,
+} from './candidateSearch.js'
 
 const GOOGLE_SEARCH_ENGINE_ID = '64a5934e4ed5142db'
 const GOOGLE_SEARCH_SCRIPT_ID = 'talentxray-google-search-script'
@@ -20,6 +27,150 @@ function getGoogleSearchApi() {
 
 function handleGoogleResultsReady(elementName, query, _promotions, results) {
   activeGoogleResultsHandler?.(elementName, query, results)
+}
+
+function plainText(value) {
+  return String(value ?? '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#039;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function getImageUrl(value) {
+  const imageUrl = typeof value === 'string' ? value : value?.url
+
+  if (!imageUrl) {
+    return ''
+  }
+
+  try {
+    const parsedUrl = new URL(imageUrl, window.location.href)
+    return parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:'
+      ? parsedUrl.href
+      : ''
+  } catch {
+    return ''
+  }
+}
+
+function cleanProfileUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') {
+    return ''
+  }
+
+  try {
+    const parsed = new URL(rawUrl)
+    if (
+      parsed.hostname.includes('google.') &&
+      parsed.pathname === '/url'
+    ) {
+      const target =
+        parsed.searchParams.get('q') ||
+        parsed.searchParams.get('url')
+      if (target) {
+        return target
+      }
+    }
+    return parsed.href
+  } catch {
+    return rawUrl
+  }
+}
+
+function normalizeGoogleProfiles(results) {
+  if (!Array.isArray(results)) {
+    return []
+  }
+
+  return results.map((result) => {
+    const item = result && typeof result === 'object' ? result : {}
+    const url = cleanProfileUrl(
+      item.unescapedUrl || item.url || item.link || '',
+    )
+
+    return {
+      title: plainText(item.title || item.titleNoFormatting),
+      url,
+      displayUrl: plainText(item.visibleUrl || item.formattedUrl),
+      snippet: plainText(
+        item.content || item.snippet || item.htmlSnippet || item.description,
+      ),
+      photoUrl: getImageUrl(
+        item.thumbnail ||
+        item.thumbnailImage ||
+        item.pagemap?.cse_thumbnail?.[0]?.src ||
+        item.pagemap?.cse_image?.[0]?.src,
+      ),
+    }
+  }).filter((profile) => profile.title || profile.snippet)
+}
+
+function readRenderedGoogleProfiles(container) {
+  return Array.from(
+    container.querySelectorAll('.gsc-result'),
+  ).map((result) => {
+    const titleElement = result.querySelector('.gs-title')
+    const profileLink = (titleElement?.matches('a[href]')
+      ? titleElement
+      : titleElement?.querySelector('a[href]'))
+      || result.querySelector('a[href*="linkedin.com/in/"]')
+      || result.querySelector('a[href]')
+
+    const rawHref =
+      profileLink?.getAttribute('data-ctorig') ||
+      profileLink?.href ||
+      ''
+
+    return {
+      title: plainText(titleElement?.innerText),
+      url: cleanProfileUrl(rawHref),
+      displayUrl: plainText(
+        result.querySelector('.gs-visibleUrl')?.innerText,
+      ),
+      snippet: plainText(result.querySelector('.gs-snippet')?.innerText),
+      photoUrl: getImageUrl(
+        result.querySelector('img.gs-image')?.src,
+      ),
+    }
+  }).filter((profile) => profile.title || profile.snippet)
+}
+
+function CandidateProfilePicture({ name, photoUrl }) {
+  const [imageFailed, setImageFailed] = useState(false)
+  const initials = plainText(name)
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0])
+    .join('')
+    .toUpperCase()
+
+  if (!photoUrl || imageFailed) {
+    return (
+      <div
+        className="candidate-profile-picture-fallback"
+        aria-label="Profile picture unavailable"
+      >
+        {initials || '?'}
+      </div>
+    )
+  }
+
+  return (
+    <img
+      className="candidate-profile-picture"
+      src={photoUrl}
+      alt={`${name || 'Candidate'} profile`}
+      loading="lazy"
+      onError={() => setImageFailed(true)}
+    />
+  )
 }
 
 function loadGoogleSearchApi() {
@@ -123,26 +274,214 @@ function loadGoogleSearchApi() {
    GOOGLE SEARCH RESULTS
    ========================================================= */
 
-function GoogleSearchResults({ query, isVisible }) {
+const STRONG_MATCH_SCORE = 75
+const MATCH_FILTER_MIN_SCORE = {
+  all: 0,
+  good: 50,
+  strong: STRONG_MATCH_SCORE,
+}
+
+const MAX_PROFILE_COUNT = 250
+const MAX_PAGES_PER_QUERY = 10
+const GOOGLE_PAGE_DELAY = 500
+const GOOGLE_PAGE_STALL_TIMEOUT = 7000
+const CURSOR_WAIT_ATTEMPTS = 8
+const CURSOR_WAIT_INTERVAL = 200
+
+function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
   const reactId = useId().replaceAll(':', '')
   const containerId = `talentxray-google-results-${reactId}`
 
   const elementRef = useRef(null)
 
   const [status, setStatus] = useState('')
+  const [isCollecting, setIsCollecting] = useState(false)
   const [useGoogleFallback, setUseGoogleFallback] = useState(false)
+  const [hasResults, setHasResults] = useState(false)
+
+  const queriesKey = queries.join('\n')
 
   const googleUrl = `https://www.google.com/search?q=${encodeURIComponent(
-    query,
+    queries[0] ?? '',
   )}`
 
   useEffect(() => {
-    if (!query || !isVisible) {
+    const queryList = queriesKey.split('\n').filter(Boolean)
+
+    if (queryList.length === 0 || !isVisible) {
       return undefined
     }
 
     let active = true
     let resultTimeoutId
+    let resultsObserver
+    let resultsSettleTimeoutId
+    let nextPageTimeoutId
+    let stallTimeoutId
+
+    let queryIndex = 0
+    let currentPage = 1
+    let activeQuery = queryList[0]
+    let pageHandled = false
+    let lastPageSignature = ''
+    const collectedByKey = new Map()
+
+    const reportProgress = () => {
+      const total = collectedByKey.size
+      setStatus(
+        `Searching strategy ${queryIndex + 1} of ${queryList.length}, page ${currentPage} — ${total} unique profile${total === 1 ? '' : 's'} found so far...`,
+      )
+    }
+
+    const finishCollection = () => {
+      if (!active) return
+      window.clearTimeout(stallTimeoutId)
+      setIsCollecting(false)
+      const total = collectedByKey.size
+      if (total > 0) {
+        setStatus(
+          `Search complete: ${total} unique LinkedIn profile${total === 1 ? '' : 's'} found across ${queryIndex + 1} search strateg${queryIndex === 0 ? 'y' : 'ies'}, ranked by how well they match your requirements.`,
+        )
+      } else {
+        setStatus('Google returned no profiles for this search.')
+        onResultsChange([])
+      }
+    }
+
+    const loadPage = (trigger) => {
+      pageHandled = false
+      window.clearTimeout(nextPageTimeoutId)
+      nextPageTimeoutId = window.setTimeout(() => {
+        if (!active) return
+        trigger()
+        reportProgress()
+        window.clearTimeout(stallTimeoutId)
+        stallTimeoutId = window.setTimeout(moveToNextQuery, GOOGLE_PAGE_STALL_TIMEOUT)
+      }, GOOGLE_PAGE_DELAY)
+    }
+
+    const moveToNextQuery = () => {
+      if (!active) return
+      queryIndex += 1
+      currentPage = 1
+      lastPageSignature = ''
+
+      if (
+        queryIndex < queryList.length &&
+        typeof elementRef.current?.execute === 'function'
+      ) {
+        activeQuery = queryList[queryIndex]
+        loadPage(() => elementRef.current?.execute(activeQuery))
+        return
+      }
+
+      queryIndex = Math.min(queryIndex, queryList.length - 1)
+      finishCollection()
+    }
+
+    const advance = (attempt = 0) => {
+      if (!active) return
+
+      if (collectedByKey.size >= MAX_PROFILE_COUNT) {
+        finishCollection()
+        return
+      }
+
+      const nextPageNumber = currentPage + 1
+      if (nextPageNumber > MAX_PAGES_PER_QUERY) {
+        moveToNextQuery()
+        return
+      }
+
+      const container = document.getElementById(containerId)
+      const nextPageNode = container
+        ? Array.from(container.querySelectorAll('.gsc-cursor-page')).find(
+            (node) => plainText(node.textContent) === String(nextPageNumber),
+          )
+        : null
+
+      if (nextPageNode) {
+        currentPage = nextPageNumber
+        loadPage(() => nextPageNode.click())
+        return
+      }
+
+      // The results callback fires before Google renders the page links.
+      if (attempt < CURSOR_WAIT_ATTEMPTS) {
+        window.clearTimeout(nextPageTimeoutId)
+        nextPageTimeoutId = window.setTimeout(
+          () => advance(attempt + 1),
+          CURSOR_WAIT_INTERVAL,
+        )
+        return
+      }
+
+      moveToNextQuery()
+    }
+
+    const publishProfiles = (profiles) => {
+      if (!active) return false
+
+      const container = document.getElementById(containerId)
+      const renderedProfiles = container
+        ? readRenderedGoogleProfiles(container)
+        : []
+      const renderedPhotosByKey = new Map(
+        renderedProfiles
+          .filter((profile) => profile.url && profile.photoUrl)
+          .map((profile) => [getProfileKey(profile.url), profile.photoUrl]),
+      )
+
+      const pageProfiles = profiles
+        .filter((profile) => isLinkedInProfileUrl(profile.url))
+        .map((profile) => ({
+          ...profile,
+          photoUrl:
+            profile.photoUrl ||
+            renderedPhotosByKey.get(getProfileKey(profile.url)) ||
+            '',
+        }))
+
+      const pageSignature = pageProfiles
+        .map((profile) => getProfileKey(profile.url))
+        .sort()
+        .join('|')
+
+      if (!pageSignature) return false
+
+      for (const profile of pageProfiles) {
+        const key = getProfileKey(profile.url)
+        const existing = collectedByKey.get(key)
+        if (!existing) {
+          collectedByKey.set(key, profile)
+        } else {
+          collectedByKey.set(key, {
+            ...existing,
+            photoUrl: existing.photoUrl || profile.photoUrl,
+            snippet:
+              profile.snippet.length > existing.snippet.length
+                ? profile.snippet
+                : existing.snippet,
+          })
+        }
+      }
+
+      window.clearTimeout(resultTimeoutId)
+      setHasResults(true)
+      setUseGoogleFallback(false)
+      onResultsChange(Array.from(collectedByKey.values()))
+
+      const isNewPage = !pageHandled && pageSignature !== lastPageSignature
+      if (isNewPage) {
+        pageHandled = true
+        lastPageSignature = pageSignature
+        window.clearTimeout(stallTimeoutId)
+        reportProgress()
+        advance()
+      }
+
+      return true
+    }
 
     const reportResults = (
       elementName,
@@ -152,42 +491,44 @@ function GoogleSearchResults({ query, isVisible }) {
       if (
         !active ||
         elementName !== googleResultsElement?.gname ||
-        resultQuery !== query
+        resultQuery !== activeQuery
       ) {
         return
       }
 
-      window.clearTimeout(resultTimeoutId)
+      const profiles = normalizeGoogleProfiles(results)
 
-      if (Array.isArray(results) && results.length > 0) {
-        setUseGoogleFallback(false)
-        setStatus(
-          'Google returned results. They are displayed below.',
-        )
-      } else if (Array.isArray(results)) {
-        setUseGoogleFallback(false)
-        setStatus(
-          'Google returned no results for this search.',
-        )
-      } else {
-        setUseGoogleFallback(true)
-        setStatus(
-          'Google did not return a usable response.',
-        )
+      if (
+        !publishProfiles(profiles) &&
+        Array.isArray(results) &&
+        !pageHandled
+      ) {
+        pageHandled = true
+        window.clearTimeout(stallTimeoutId)
+        moveToNextQuery()
       }
     }
 
     activeGoogleResultsHandler = reportResults
 
-    setUseGoogleFallback(false)
-    setStatus('Search submitted. Loading Google results...')
+    window.queueMicrotask(() => {
+      if (active) {
+        setUseGoogleFallback(false)
+        setHasResults(false)
+        setIsCollecting(true)
+        setStatus(
+          `Search submitted. Running ${queryList.length} search strateg${queryList.length === 1 ? 'y' : 'ies'} to collect matching profiles...`,
+        )
+      }
+    })
 
     resultTimeoutId = window.setTimeout(() => {
-      if (active) {
+      if (active && collectedByKey.size === 0) {
         setUseGoogleFallback(true)
         setStatus(
           'Google results did not load here. Open the search directly in Google.',
         )
+        onResultsChange([])
       }
     }, GOOGLE_RESULT_TIMEOUT)
 
@@ -232,13 +573,36 @@ function GoogleSearchResults({ query, isVisible }) {
         elementRef.current = element
         googleResultsElement = element
 
-        element.execute(query)
+        const container = document.getElementById(containerId)
+
+        if (container) {
+          resultsObserver = new MutationObserver(() => {
+            window.clearTimeout(resultsSettleTimeoutId)
+            resultsSettleTimeoutId = window.setTimeout(() => {
+              publishProfiles(readRenderedGoogleProfiles(container))
+            }, 500)
+          })
+          resultsObserver.observe(container, {
+            childList: true,
+            characterData: true,
+            subtree: true,
+          })
+
+          resultsSettleTimeoutId = window.setTimeout(() => {
+            publishProfiles(readRenderedGoogleProfiles(container))
+          }, 500)
+        }
+
+        element.execute(activeQuery)
+        stallTimeoutId = window.setTimeout(moveToNextQuery, GOOGLE_PAGE_STALL_TIMEOUT)
       })
       .catch(() => {
         if (!active) return
 
         window.clearTimeout(resultTimeoutId)
+        onResultsChange([])
 
+        setIsCollecting(false)
         setUseGoogleFallback(true)
         setStatus(
           'Google search interface unavailable. Open the direct search below.',
@@ -249,6 +613,10 @@ function GoogleSearchResults({ query, isVisible }) {
       active = false
 
       window.clearTimeout(resultTimeoutId)
+      window.clearTimeout(resultsSettleTimeoutId)
+      window.clearTimeout(nextPageTimeoutId)
+      window.clearTimeout(stallTimeoutId)
+      resultsObserver?.disconnect()
 
       if (
         activeGoogleResultsHandler === reportResults
@@ -256,7 +624,7 @@ function GoogleSearchResults({ query, isVisible }) {
         activeGoogleResultsHandler = null
       }
     }
-  }, [containerId, isVisible, query])
+  }, [containerId, isVisible, onResultsChange, queriesKey])
 
   if (!GOOGLE_SEARCH_ENGINE_ID.trim()) {
     return (
@@ -267,13 +635,16 @@ function GoogleSearchResults({ query, isVisible }) {
   }
 
   return (
-    <div className="google-search-panel">
+    <div className={`google-search-panel${hasResults ? ' has-dashboard-results' : ''}`}>
 
       <p
-        className="google-search-status"
+        className={`google-search-status${isCollecting ? ' is-collecting' : ''}`}
         role="status"
         aria-live="polite"
       >
+        {isCollecting && (
+          <span className="search-spinner" aria-hidden="true"></span>
+        )}
         {status}
       </p>
 
@@ -305,7 +676,8 @@ function GoogleSearchResults({ query, isVisible }) {
       ) : (
         <div
           id={containerId}
-          className="google-search-widget"
+          className={`google-search-widget${hasResults ? ' has-dashboard-results' : ''}`}
+          aria-hidden={hasResults}
         />
       )}
 
@@ -344,18 +716,6 @@ function normalizeSearchTerm(value) {
     .join('')
     .replace(/\s+/g, ' ')
     .trim()
-}
-
-function escapeSearchTerm(value) {
-  return value
-    .replaceAll('\\', '\\\\')
-    .replaceAll('"', '\\"')
-}
-
-function formatSearchTerm(value) {
-  return `"${escapeSearchTerm(
-    normalizeSearchTerm(value),
-  )}"`
 }
 
 function parseSkills(value) {
@@ -398,6 +758,10 @@ function CandidateNetwork() {
 
       {/* Large animated orbit */}
       <div className="talent-orbit"></div>
+      <div className="talent-orbit-inner"></div>
+
+      <span className="talent-pulse talent-pulse-1"></span>
+      <span className="talent-pulse talent-pulse-2"></span>
 
       {/* Decorative orbit dots */}
       <span className="orbit-dot orbit-dot-1"></span>
@@ -418,14 +782,13 @@ function CandidateNetwork() {
           />
         </div>
 
-        <div className="talent-lines">
-
-          <span className="line-large"></span>
-
-          <span className="line-medium"></span>
-
-          <span className="line-small"></span>
-
+        <div className="talent-details">
+          <strong>Arjun Mehta</strong>
+          <span>Senior Sales Manager</span>
+          <div className="match-meter">
+            <span className="match-meter-fill"></span>
+          </div>
+          <em className="match-label">98% profile match</em>
         </div>
 
         <div className="verified">
@@ -448,12 +811,9 @@ function CandidateNetwork() {
           />
         </div>
 
-        <div className="talent-lines">
-
-          <span className="line-large"></span>
-
-          <span className="line-medium"></span>
-
+        <div className="talent-details talent-details-compact">
+          <strong>Priya Nair</strong>
+          <span>Product Lead</span>
         </div>
 
       </div>
@@ -472,12 +832,9 @@ function CandidateNetwork() {
           />
         </div>
 
-        <div className="talent-lines">
-
-          <span className="line-large"></span>
-
-          <span className="line-medium"></span>
-
+        <div className="talent-details talent-details-compact">
+          <strong>Meera Iyer</strong>
+          <span>HR Director</span>
         </div>
 
       </div>
@@ -558,7 +915,21 @@ function CandidateNetwork() {
 const SEARCH_HISTORY_STORAGE_KEY =
   'talentxray.searchHistory'
 
-const SEARCH_HISTORY_LIMIT = 10
+const SEARCH_HISTORY_LIMIT = 50
+
+const EMPTY_CRITERIA = {
+  jobTitle: '',
+  skills: '',
+  location: '',
+  experience: '0',
+  generalQuery: '',
+}
+
+function getPageFromHash(hash) {
+  if (hash === '#candidates') return 'candidates'
+  if (hash === '#saved-searches') return 'saved'
+  return 'home'
+}
 
 function readSearchHistory() {
   try {
@@ -620,6 +991,10 @@ function readSearchHistory() {
         experience: String(
           Number(experience),
         ),
+        generalQuery:
+          typeof item.generalQuery === 'string'
+            ? normalizeSearchTerm(item.generalQuery)
+            : '',
         searchedAt: item.searchedAt,
       })
 
@@ -653,6 +1028,10 @@ function getSearchHistoryKey(criteria) {
     ).toLowerCase(),
 
     String(Number(criteria.experience)),
+
+    normalizeSearchTerm(
+      criteria.generalQuery || '',
+    ).toLowerCase(),
   ])
 }
 
@@ -678,18 +1057,28 @@ function formatSearchDate(value) {
 function App() {
 
   const [
-    isCandidatesPage,
-    setIsCandidatesPage,
+    page,
+    setPage,
   ] = useState(
-    window.location.hash === '#candidates',
+    () => getPageFromHash(window.location.hash),
   )
 
-  const [criteria, setCriteria] = useState({
-    jobTitle: '',
-    skills: '',
-    location: '',
-    experience: '0',
-  })
+  const isCandidatesPage = page === 'candidates'
+  const isSavedPage = page === 'saved'
+
+  const [criteria, setCriteria] = useState(
+    EMPTY_CRITERIA,
+  )
+
+  const [
+    savedFilter,
+    setSavedFilter,
+  ] = useState('')
+
+  const [
+    savedSort,
+    setSavedSort,
+  ] = useState('newest')
 
   const [
     validationMessage,
@@ -707,6 +1096,16 @@ function App() {
   ] = useState('')
 
   const [
+    searchPlan,
+    setSearchPlan,
+  ] = useState({ queries: [], requirements: null })
+
+  const [
+    matchFilter,
+    setMatchFilter,
+  ] = useState('all')
+
+  const [
     googleSearchEnabled,
     setGoogleSearchEnabled,
   ] = useState(false)
@@ -715,6 +1114,16 @@ function App() {
     copyMessage,
     setCopyMessage,
   ] = useState('')
+
+  const [
+    downloadMessage,
+    setDownloadMessage,
+  ] = useState('')
+
+  const [
+    profileResults,
+    setProfileResults,
+  ] = useState([])
 
   const [
     searchHistory,
@@ -750,11 +1159,10 @@ function App() {
 
     const syncPageWithHash = () => {
 
-      const showCandidates =
-        window.location.hash === '#candidates'
-
-      setIsCandidatesPage(
-        showCandidates,
+      setPage(
+        getPageFromHash(
+          window.location.hash,
+        ),
       )
 
       window.scrollTo({
@@ -810,7 +1218,10 @@ function App() {
     setValidationMessage('')
     setSearchQuery('')
     setGoogleQuery('')
+    setSearchPlan({ queries: [], requirements: null })
     setCopyMessage('')
+    setProfileResults([])
+    setDownloadMessage('')
   }
 
   /* =====================================================
@@ -818,6 +1229,66 @@ function App() {
      ===================================================== */
 
   function runSearch(searchCriteria) {
+
+    const generalQuery =
+      normalizeSearchTerm(
+        searchCriteria.generalQuery || '',
+      )
+
+    if (generalQuery) {
+      setValidationMessage('')
+
+      const plan = buildSearchPlan({ generalQuery })
+      const generatedQuery = plan.queries[0]
+
+      setSearchPlan(plan)
+      setMatchFilter('all')
+      setSearchQuery(plan.queries.join('\n'))
+      setGoogleQuery(generatedQuery)
+      setProfileResults([])
+      setDownloadMessage('')
+      setGoogleSearchEnabled(true)
+      setCopyMessage('')
+
+      const historyEntry = {
+        jobTitle: generalQuery,
+        skills: '',
+        location: 'Any',
+        experience: '0',
+        generalQuery,
+        searchedAt: new Date().toISOString(),
+      }
+
+      const isConsecutiveDuplicate =
+        searchHistory.length > 0 &&
+        getSearchHistoryKey(searchHistory[0]) ===
+          getSearchHistoryKey(historyEntry)
+
+      const nextHistory = isConsecutiveDuplicate
+        ? searchHistory
+        : [historyEntry, ...searchHistory].slice(
+            0,
+            SEARCH_HISTORY_LIMIT,
+          )
+
+      if (!isConsecutiveDuplicate) {
+        setSearchHistory(nextHistory)
+      }
+
+      try {
+        window.localStorage.setItem(
+          SEARCH_HISTORY_STORAGE_KEY,
+          JSON.stringify(nextHistory),
+        )
+        setHistoryMessage('')
+      } catch {
+        setHistoryMessage(
+          'Search history could not be saved in this browser.',
+        )
+      }
+
+      return true
+    }
 
     const jobTitle =
       normalizeSearchTerm(
@@ -875,59 +1346,39 @@ function App() {
 
       setSearchQuery('')
       setGoogleQuery('')
+      setSearchPlan({ queries: [], requirements: null })
       setCopyMessage('')
 
       return false
     }
-
-    const queryParts = [
-      'site:linkedin.com/in/',
-      formatSearchTerm(jobTitle),
-    ]
 
     const skills =
       parseSkills(
         searchCriteria.skills,
       )
 
-    if (skills.length > 0) {
-
-      queryParts.push(
-        `(${skills
-          .map(formatSearchTerm)
-          .join(' OR ')})`,
-      )
-
-    }
-
-    queryParts.push(
-      formatSearchTerm(location),
-    )
-
-    const experienceUnit =
-      experience === 1
-        ? 'year'
-        : 'years'
-
-    queryParts.push(
-      formatSearchTerm(
-        `${experience} ${experienceUnit} experience`,
-      ),
-    )
-
     setValidationMessage('')
 
-    const generatedQuery =
-      queryParts.join(' ')
+    const plan = buildSearchPlan({
+      jobTitle,
+      skills,
+      location,
+      minExperience: experience,
+    })
+
+    setSearchPlan(plan)
+    setMatchFilter('all')
 
     setSearchQuery(
-      generatedQuery,
+      plan.queries.join('\n'),
     )
 
     setGoogleQuery(
-      generatedQuery,
+      plan.queries[0],
     )
 
+    setProfileResults([])
+    setDownloadMessage('')
     setGoogleSearchEnabled(true)
     setCopyMessage('')
 
@@ -1009,7 +1460,7 @@ function App() {
 
       pushCandidatesPage()
 
-      setIsCandidatesPage(true)
+      setPage('candidates')
 
       window.scrollTo({
         top: 0,
@@ -1024,16 +1475,23 @@ function App() {
 
     const restoredCriteria = {
       jobTitle:
-        historyEntry.jobTitle,
+        historyEntry.generalQuery
+          ? ''
+          : historyEntry.jobTitle,
 
       skills:
         historyEntry.skills,
 
       location:
-        historyEntry.location,
+        historyEntry.generalQuery
+          ? ''
+          : historyEntry.location,
 
       experience:
         historyEntry.experience,
+
+      generalQuery:
+        historyEntry.generalQuery || '',
     }
 
     setCriteria(
@@ -1048,7 +1506,7 @@ function App() {
 
       pushCandidatesPage()
 
-      setIsCandidatesPage(true)
+      setPage('candidates')
 
       window.scrollTo({
         top: 0,
@@ -1086,6 +1544,131 @@ function App() {
     }
   }
 
+  function handleDeleteHistoryEntry(
+    entryToDelete,
+  ) {
+
+    const nextHistory =
+      searchHistory.filter(
+        (entry) =>
+          entry.searchedAt !==
+          entryToDelete.searchedAt,
+      )
+
+    setSearchHistory(nextHistory)
+
+    try {
+
+      window.localStorage.setItem(
+        SEARCH_HISTORY_STORAGE_KEY,
+        JSON.stringify(nextHistory),
+      )
+
+      setHistoryMessage('')
+
+    } catch {
+
+      setHistoryMessage(
+        'The saved search was removed for this session but could not be updated in browser storage.',
+      )
+
+    }
+  }
+
+  function handleNewSearch() {
+
+    setCriteria(EMPTY_CRITERIA)
+    setValidationMessage('')
+    setSearchQuery('')
+    setGoogleQuery('')
+    setSearchPlan({
+      queries: [],
+      requirements: null,
+    })
+    setMatchFilter('all')
+    setCopyMessage('')
+    setProfileResults([])
+    setDownloadMessage('')
+    setGoogleSearchEnabled(false)
+
+    if (
+      window.location.hash !== '#top'
+    ) {
+      window.history.pushState(
+        null,
+        '',
+        '#top',
+      )
+    }
+
+    setPage('home')
+
+    window.scrollTo({
+      top: 0,
+      behavior: 'auto',
+    })
+
+    window.requestAnimationFrame(() => {
+      document
+        .querySelector(
+          'input[name="jobTitle"]',
+        )
+        ?.focus()
+    })
+  }
+
+  const savedSearches = useMemo(() => {
+
+    const needle =
+      savedFilter.trim().toLowerCase()
+
+    const matching = needle
+      ? searchHistory.filter((entry) =>
+          [
+            entry.generalQuery,
+            entry.jobTitle,
+            entry.skills,
+            entry.location,
+          ]
+            .join(' ')
+            .toLowerCase()
+            .includes(needle),
+        )
+      : [...searchHistory]
+
+    if (savedSort === 'oldest') {
+      matching.reverse()
+    } else if (savedSort === 'title') {
+      matching.sort((a, b) =>
+        a.jobTitle.localeCompare(
+          b.jobTitle,
+        ),
+      )
+    }
+
+    return matching
+
+  }, [searchHistory, savedFilter, savedSort])
+
+  const savedStats = useMemo(() => ({
+    total: searchHistory.length,
+    locations: new Set(
+      searchHistory
+        .filter((entry) => !entry.generalQuery)
+        .map((entry) =>
+          entry.location.toLowerCase(),
+        ),
+    ).size,
+    textSearches: searchHistory.filter(
+      (entry) => entry.generalQuery,
+    ).length,
+    lastSearched: searchHistory[0]
+      ? formatSearchDate(
+          searchHistory[0].searchedAt,
+        )
+      : '—',
+  }), [searchHistory])
+
   async function handleCopyQuery() {
 
     try {
@@ -1107,6 +1690,168 @@ function App() {
     }
   }
 
+  const rankedProfiles = useMemo(
+    () => rankProfiles(profileResults, searchPlan.requirements),
+    [profileResults, searchPlan.requirements],
+  )
+
+  const strongMatchCount = rankedProfiles.filter(
+    (profile) => profile.score >= STRONG_MATCH_SCORE,
+  ).length
+
+  const visibleProfiles = rankedProfiles.filter(
+    (profile) => profile.score >= (MATCH_FILTER_MIN_SCORE[matchFilter] ?? 0),
+  )
+
+  function handleDownloadProfiles() {
+    const renderedProfiles = visibleProfiles
+
+    if (renderedProfiles.length === 0) {
+      setDownloadMessage(
+        'No visible profile details are available to export yet. Wait for the search results to finish loading and try again.',
+      )
+      return
+    }
+
+    const escapeHtml = (value) => String(value ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#039;')
+
+    const searchLabel = normalizeSearchTerm(
+      criteria.generalQuery || criteria.jobTitle,
+    )
+    const requirementSummary = criteria.generalQuery
+      ? `General search: ${normalizeSearchTerm(criteria.generalQuery)}`
+      : [
+          `Role: ${normalizeSearchTerm(criteria.jobTitle)}`,
+          `Location: ${normalizeSearchTerm(criteria.location)}`,
+          parseSkills(criteria.skills).length > 0
+            ? `Skills: ${parseSkills(criteria.skills).join(', ')}`
+            : '',
+          `Min. experience: ${criteria.experience}+ yrs`,
+        ].filter(Boolean).join('  |  ')
+
+    const scoreColor = (score) => {
+      if (score >= 75) return '#15803d'
+      if (score >= 50) return '#b45309'
+      return '#6b7280'
+    }
+
+    const experienceCell = (profile) => {
+      if (profile.experienceYears === null) return 'Not stated'
+      return `${profile.experienceYears} yrs${profile.experienceSource === 'estimated' ? ' (est.)' : ''}`
+    }
+
+    const meetsExperienceLabel = {
+      yes: 'Yes',
+      no: 'No',
+      unknown: 'Unknown',
+      'n/a': '—',
+    }
+
+    const rows = renderedProfiles.map((profile, index) => {
+      const rowBg = index % 2 === 1 ? '#f9fafb' : '#ffffff'
+
+      return `
+        <tr style="background-color:${rowBg};">
+          <td style="text-align:center;color:#6b7280;">${index + 1}</td>
+          <td style="text-align:center;font-weight:700;color:${scoreColor(profile.score)};">${profile.score}%</td>
+          <td style="font-weight:700;color:#111827;">${escapeHtml(profile.name)}</td>
+          <td style="color:#374151;">${escapeHtml(profile.headline)}</td>
+          <td>${escapeHtml(profile.company)}</td>
+          <td>${escapeHtml(profile.location)}</td>
+          <td style="text-align:center;">${escapeHtml(experienceCell(profile))}</td>
+          <td style="text-align:center;">${meetsExperienceLabel[profile.experienceMatch]}</td>
+          <td>${escapeHtml(profile.matchedSkills.join(', '))}</td>
+          <td>${escapeHtml(profile.education)}</td>
+          <td><a href="${escapeHtml(profile.url)}" style="color:#0e7490;text-decoration:underline;">${escapeHtml(profile.url)}</a></td>
+          <td style="color:#374151;">${escapeHtml(profile.snippet)}</td>
+        </tr>`
+    }).join('')
+
+    const html = `
+      <html xmlns:o="urn:schemas-microsoft-com:office:office"
+            xmlns:x="urn:schemas-microsoft-com:office:excel"
+            xmlns="http://www.w3.org/TR/REC-html40">
+        <head>
+          <meta charset="UTF-8">
+          <style>
+            table { border-collapse: collapse; font-family: Calibri, Arial, sans-serif; font-size: 11pt; }
+            th { background-color: #151c24; color: #ffffff; font-weight: bold; text-align: left; padding: 10px 12px; border: 1px solid #374151; border-bottom: 3px solid #f59e0b; white-space: nowrap; }
+            td { padding: 9px 12px; border: 1px solid #d1d5db; vertical-align: top; word-wrap: break-word; }
+            .report-title { font-size: 16pt; font-weight: bold; color: #111827; border: 0; padding: 6px 0; }
+            .report-meta { color: #4b5563; border: 0; padding: 2px 0 10px; }
+          </style>
+        </head>
+        <body>
+          <table>
+            <colgroup>
+              <col style="width:45px;" />
+              <col style="width:70px;" />
+              <col style="width:170px;" />
+              <col style="width:260px;" />
+              <col style="width:170px;" />
+              <col style="width:140px;" />
+              <col style="width:110px;" />
+              <col style="width:95px;" />
+              <col style="width:160px;" />
+              <col style="width:200px;" />
+              <col style="width:300px;" />
+              <col style="width:380px;" />
+            </colgroup>
+            <tr><td class="report-title" colspan="12">TalentScout candidate report</td></tr>
+            <tr><td class="report-meta" colspan="12">${escapeHtml(requirementSummary)}  |  ${renderedProfiles.length} candidates, ranked by match  |  Exported ${escapeHtml(new Date().toLocaleString())}</td></tr>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Match</th>
+                <th>Candidate Name</th>
+                <th>Headline / Role</th>
+                <th>Company</th>
+                <th>Location</th>
+                <th>Experience</th>
+                <th>Meets Exp.</th>
+                <th>Matched Skills</th>
+                <th>Education</th>
+                <th>LinkedIn Profile URL</th>
+                <th>Profile Summary</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows}
+            </tbody>
+          </table>
+        </body>
+      </html>`
+
+    const blob = new Blob(
+      ['\ufeff', html],
+      { type: 'application/vnd.ms-excel;charset=utf-8' },
+    )
+    const downloadUrl = window.URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    const safeJobTitle = searchLabel
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'candidates'
+
+    link.href = downloadUrl
+    link.download = `${safeJobTitle}-profiles.xls`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(
+      () => window.URL.revokeObjectURL(downloadUrl),
+      1000,
+    )
+    setDownloadMessage(
+      `Exported ${renderedProfiles.length} profile${renderedProfiles.length === 1 ? '' : 's'} with their visible search details.`,
+    )
+  }
+
   return (
 
     <main className="workspace">
@@ -1120,17 +1865,20 @@ function App() {
         <a
           className="wordmark"
           href="#top"
-          aria-label="FindBest-1 home"
+          aria-label="TalentScout home"
         >
           <span
             className="wordmark-mark"
             aria-hidden="true"
           >
-            F
+            <img
+              src={talentScoutLogo}
+              alt=""
+            />
           </span>
 
-          <span>
-            FindBest-1
+          <span className="wordmark-text">
+            Talent<span>Scout</span>
           </span>
         </a>
 
@@ -1141,9 +1889,9 @@ function App() {
 
           <a
             className={`nav-link${
-              isCandidatesPage
-                ? ''
-                : ' is-active'
+              page === 'home'
+                ? ' is-active'
+                : ''
             }`}
             href="#top"
           >
@@ -1186,8 +1934,12 @@ function App() {
           </a>
 
           <a
-            className="nav-link"
-            href="#search-history"
+            className={`nav-link${
+              isSavedPage
+                ? ' is-active'
+                : ''
+            }`}
+            href="#saved-searches"
           >
 
             <svg
@@ -1209,16 +1961,14 @@ function App() {
             ☼
           </span>
 
-          <span className="topbar-status">
-
-            <span
-              className="status-dot"
-              aria-hidden="true"
-            />
-
-            Search Workspace Online
-
-          </span>
+          <button
+            className="new-search-button"
+            type="button"
+            onClick={handleNewSearch}
+          >
+            <span aria-hidden="true">+</span>
+            {' '}New Search
+          </button>
 
           <span
             className="account-icon"
@@ -1251,6 +2001,34 @@ function App() {
 
       </header>
 
+      <nav
+        className="mobile-nav"
+        aria-label="Mobile navigation"
+      >
+
+        <a
+          className={page === 'home' ? 'is-active' : ''}
+          href="#top"
+        >
+          Home
+        </a>
+
+        <a
+          className={isCandidatesPage ? 'is-active' : ''}
+          href="#candidates"
+        >
+          Candidates
+        </a>
+
+        <a
+          className={isSavedPage ? 'is-active' : ''}
+          href="#saved-searches"
+        >
+          Saved Searches
+        </a>
+
+      </nav>
+
       {/* =================================================
           HOME PAGE
           ================================================= */}
@@ -1258,7 +2036,7 @@ function App() {
       <div
         className="page-content"
         id="top"
-        hidden={isCandidatesPage}
+        hidden={page !== 'home'}
       >
 
         <section
@@ -1528,45 +2306,44 @@ function App() {
 
           </div>
 
-          <div className="more-filters">
+          <div className="general-search-bar">
 
-            <button
-              className="more-filters-button"
-              type="button"
+            <label
+              className="general-search-label"
+              htmlFor="general-search-input"
             >
-
               <svg
                 viewBox="0 0 24 24"
                 aria-hidden="true"
               >
-                <path d="M4 6h16M7 12h10M10 18h4" />
-
                 <circle
-                  cx="8"
-                  cy="6"
-                  r="2"
+                  cx="10.8"
+                  cy="10.8"
+                  r="6.4"
                 />
-
-                <circle
-                  cx="15"
-                  cy="12"
-                  r="2"
-                />
-
-                <circle
-                  cx="12"
-                  cy="18"
-                  r="2"
-                />
+                <path d="m15.5 15.5 5 5" />
               </svg>
+              Quick General Search
+            </label>
 
-              More filters
-
-              <span>
-                ⌄
-              </span>
-
-            </button>
+            <div className="general-search-controls">
+              <input
+                id="general-search-input"
+                name="generalQuery"
+                type="text"
+                value={criteria.generalQuery}
+                onChange={
+                  handleInputChange
+                }
+                placeholder='Search with general text, e.g. "Senior React developer in Bangalore with 5 years experience"'
+              />
+              <button
+                className="general-search-submit"
+                type="submit"
+              >
+                Search Text
+              </button>
+            </div>
 
           </div>
 
@@ -1587,7 +2364,7 @@ function App() {
 
         <section
           className="feature-row"
-          aria-label="FindBest benefits"
+          aria-label="TalentScout benefits"
         >
 
           <div className="feature-item">
@@ -1676,135 +2453,6 @@ function App() {
 
         </section>
 
-        {/* =================================================
-            SAVED SEARCHES
-            ================================================= */}
-
-        <section
-          className="search-history"
-          id="search-history"
-          aria-live="polite"
-        >
-
-          <div className="search-history-heading">
-
-            <h2>
-              Saved searches
-            </h2>
-
-            <button
-              className="clear-history-button"
-              type="button"
-              onClick={
-                handleClearHistory
-              }
-              disabled={
-                searchHistory.length === 0
-              }
-            >
-              Clear history
-            </button>
-
-          </div>
-
-          {historyMessage && (
-            <p
-              className="history-message"
-              role="alert"
-            >
-              {historyMessage}
-            </p>
-          )}
-
-          {searchHistory.length === 0 ? (
-
-            <p className="history-empty">
-              No saved searches yet.
-              Run a search to save it here.
-            </p>
-
-          ) : (
-
-            <ul className="search-history-list">
-
-              {searchHistory.map(
-                (entry) => (
-
-                  <li
-                    key={`${entry.searchedAt}-${entry.jobTitle}-${entry.location}`}
-                    className="search-history-item"
-                  >
-
-                    <div className="history-entry-details">
-
-                      <h3>
-                        {entry.jobTitle}
-                      </h3>
-
-                      <p>
-                        <span>
-                          Location:
-                        </span>{' '}
-                        {entry.location}
-                      </p>
-
-                      {entry.skills && (
-                        <p>
-                          <span>
-                            Skills:
-                          </span>{' '}
-                          {entry.skills}
-                        </p>
-                      )}
-
-                      <p>
-                        <span>
-                          Experience:
-                        </span>{' '}
-                        {entry.experience}{' '}
-                        {Number(
-                          entry.experience,
-                        ) === 1
-                          ? 'year'
-                          : 'years'}
-                        +
-                      </p>
-
-                      <time
-                        dateTime={
-                          entry.searchedAt
-                        }
-                      >
-                        {formatSearchDate(
-                          entry.searchedAt,
-                        )}
-                      </time>
-
-                    </div>
-
-                    <button
-                      className="rerun-search-button"
-                      type="button"
-                      onClick={() =>
-                        handleRerunSearch(
-                          entry,
-                        )
-                      }
-                    >
-                      Rerun
-                    </button>
-
-                  </li>
-
-                ),
-              )}
-
-            </ul>
-
-          )}
-
-        </section>
-
       </div>
 
       {/* =================================================
@@ -1863,7 +2511,8 @@ function App() {
 
                   <span>
                     {normalizeSearchTerm(
-                      criteria.jobTitle,
+                      criteria.generalQuery ||
+                        criteria.jobTitle,
                     )}
                   </span>
 
@@ -1891,6 +2540,20 @@ function App() {
               className="criteria-summary"
               aria-label="Search criteria"
             >
+
+              {criteria.generalQuery ? (
+
+              <span>
+                <strong>
+                  Text search
+                </strong>
+
+                {searchPlan.queries.length}{' '}
+                search strategies
+              </span>
+
+              ) : (
+              <>
 
               <span>
                 <strong>
@@ -1937,6 +2600,9 @@ function App() {
 
               </span>
 
+              </>
+              )}
+
             </section>
 
             <section
@@ -1954,24 +2620,157 @@ function App() {
                   </h2>
 
                   <p>
-                    Search results from Google
+                    Ranked by how well each profile matches your requirements
                   </p>
 
                 </div>
 
-                <span className="results-count">
-                  LinkedIn profiles
-                </span>
+                <div className="candidate-results-actions">
+                  <span className="results-count">
+                    {rankedProfiles.length > 0
+                      ? `${rankedProfiles.length} profiles · ${strongMatchCount} strong`
+                      : 'LinkedIn profiles'}
+                  </span>
+
+                  <label className="match-filter">
+                    <span className="visually-hidden">Filter by match</span>
+                    <select
+                      value={matchFilter}
+                      onChange={(event) => setMatchFilter(event.target.value)}
+                    >
+                      <option value="all">All matches</option>
+                      <option value="good">Good match (50%+)</option>
+                      <option value="strong">Strong match (75%+)</option>
+                    </select>
+                  </label>
+
+                  <button
+                    className="download-profiles-button"
+                    type="button"
+                    disabled={visibleProfiles.length === 0}
+                    onClick={handleDownloadProfiles}
+                  >
+                    Download Excel
+                  </button>
+                </div>
 
               </div>
 
+              {downloadMessage && (
+                <p className="download-profiles-message" role="status">
+                  {downloadMessage}
+                </p>
+              )}
+
               {googleSearchEnabled && (
                 <GoogleSearchResults
-                  query={googleQuery}
+                  queries={searchPlan.queries}
                   isVisible={
                     isCandidatesPage
                   }
+                  onResultsChange={
+                    setProfileResults
+                  }
                 />
+              )}
+
+              {rankedProfiles.length > 0 && visibleProfiles.length === 0 && (
+                <p className="candidate-filter-empty">
+                  No profiles reach this match level yet. Choose a lower filter
+                  or wait for more results to load.
+                </p>
+              )}
+
+              {visibleProfiles.length > 0 && (
+                <div
+                  className="candidate-profiles-list"
+                  aria-label="Candidate profiles"
+                >
+                  {visibleProfiles.map((profile) => (
+                    <article
+                      className="candidate-profile-card"
+                      key={getProfileKey(profile.url)}
+                    >
+                      <CandidateProfilePicture
+                        name={profile.name}
+                        photoUrl={profile.photoUrl}
+                      />
+                      <div className="candidate-profile-content">
+                        <div className="candidate-profile-heading">
+                          <div>
+                            <h3>
+                              {profile.name || 'Candidate profile'}
+                              <span
+                                className={`match-score${
+                                  profile.score >= STRONG_MATCH_SCORE
+                                    ? ' is-strong'
+                                    : profile.score >= MATCH_FILTER_MIN_SCORE.good
+                                      ? ' is-good'
+                                      : ''
+                                }`}
+                              >
+                                {profile.score}% match
+                              </span>
+                            </h3>
+                            {profile.headline && (
+                              <p className="candidate-profile-headline">
+                                {profile.headline}
+                              </p>
+                            )}
+                            <ul className="candidate-facts">
+                              {profile.company && (
+                                <li>🏢 {profile.company}</li>
+                              )}
+                              {profile.location && (
+                                <li className={profile.locationMatch ? 'is-match' : ''}>
+                                  📍 {profile.location}
+                                </li>
+                              )}
+                              {profile.experienceYears !== null && (
+                                <li
+                                  className={
+                                    profile.experienceMatch === 'yes'
+                                      ? 'is-match'
+                                      : profile.experienceMatch === 'no'
+                                        ? 'is-miss'
+                                        : ''
+                                  }
+                                >
+                                  ⏱ {profile.experienceYears} yrs
+                                  {profile.experienceSource === 'estimated' ? ' (est.)' : ''}
+                                </li>
+                              )}
+                              {profile.matchedSkills.map((skill) => (
+                                <li className="is-match" key={skill}>
+                                  ✓ {skill}
+                                </li>
+                              ))}
+                              {profile.education && (
+                                <li>🎓 {profile.education}</li>
+                              )}
+                            </ul>
+                          </div>
+                          {profile.url && (
+                            <a
+                              className="candidate-profile-link"
+                              href={profile.url}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              View profile
+                              <span aria-hidden="true"> ↗</span>
+                            </a>
+                          )}
+                        </div>
+                        {profile.snippet && (
+                          <p className="candidate-profile-snippet">
+                            {profile.snippet}
+                          </p>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                </div>
               )}
 
             </section>
@@ -1981,7 +2780,7 @@ function App() {
               <details className="candidate-query-details">
 
                 <summary>
-                  View search query
+                  View search queries
                 </summary>
 
                 <code className="query-text">
@@ -2010,7 +2809,7 @@ function App() {
             )}
 
             <p className="candidate-results-disclaimer">
-              FindBest-1 searches public web
+              TalentScout searches public web
               results. Profile details and
               experience are provided by
               third-party sources and have not
@@ -2063,6 +2862,332 @@ function App() {
             </a>
 
           </section>
+
+        )}
+
+      </section>
+
+      {/* =================================================
+          SAVED SEARCHES PAGE
+          ================================================= */}
+
+      <section
+        className="saved-page"
+        id="saved-searches"
+        aria-labelledby="saved-page-title"
+        hidden={!isSavedPage}
+      >
+
+        <div className="candidate-page-topline">
+
+          <a
+            className="back-to-dashboard"
+            href="#top"
+          >
+            <span aria-hidden="true">
+              ←
+            </span>
+
+            Back to dashboard
+          </a>
+
+          <span className="candidate-source-badge">
+            Stored in this browser
+          </span>
+
+        </div>
+
+        <div className="saved-page-heading">
+
+          <div>
+
+            <p className="eyebrow">
+              YOUR LIBRARY
+            </p>
+
+            <h1 id="saved-page-title">
+              Saved{' '}
+              <span>searches</span>
+            </h1>
+
+            <p className="candidate-page-description">
+              Every search you run is saved
+              here. Rerun it to get fresh
+              results, or remove the ones you
+              no longer need.
+            </p>
+
+          </div>
+
+          <div className="saved-page-actions">
+
+            <button
+              className="new-search-button"
+              type="button"
+              onClick={handleNewSearch}
+            >
+              <span aria-hidden="true">+</span>
+              {' '}New Search
+            </button>
+
+            <button
+              className="clear-history-button"
+              type="button"
+              onClick={handleClearHistory}
+              disabled={
+                searchHistory.length === 0
+              }
+            >
+              Clear all
+            </button>
+
+          </div>
+
+        </div>
+
+        <div
+          className="saved-stats"
+          aria-label="Saved search summary"
+        >
+
+          <div className="saved-stat">
+            <strong>{savedStats.total}</strong>
+            <span>Saved searches</span>
+          </div>
+
+          <div className="saved-stat">
+            <strong>{savedStats.locations}</strong>
+            <span>Locations covered</span>
+          </div>
+
+          <div className="saved-stat">
+            <strong>{savedStats.textSearches}</strong>
+            <span>Text searches</span>
+          </div>
+
+          <div className="saved-stat saved-stat-wide">
+            <strong>{savedStats.lastSearched}</strong>
+            <span>Last searched</span>
+          </div>
+
+        </div>
+
+        {historyMessage && (
+          <p
+            className="history-message"
+            role="alert"
+          >
+            {historyMessage}
+          </p>
+        )}
+
+        {searchHistory.length === 0 ? (
+
+          <div className="saved-empty">
+
+            <span
+              className="empty-icon"
+              aria-hidden="true"
+            >
+              <svg viewBox="0 0 24 24">
+                <path d="M6 3.5h12v17l-6-4-6 4z" />
+              </svg>
+            </span>
+
+            <h2>
+              No saved searches yet
+            </h2>
+
+            <p>
+              Run a candidate search and it
+              will appear here automatically,
+              ready to rerun anytime.
+            </p>
+
+            <button
+              className="new-search-button"
+              type="button"
+              onClick={handleNewSearch}
+            >
+              <span aria-hidden="true">+</span>
+              {' '}Start your first search
+            </button>
+
+          </div>
+
+        ) : (
+
+          <>
+
+            <div className="saved-toolbar">
+
+              <input
+                className="saved-filter-input"
+                type="search"
+                value={savedFilter}
+                onChange={(event) =>
+                  setSavedFilter(
+                    event.target.value,
+                  )
+                }
+                placeholder="Filter by role, skill or location"
+                aria-label="Filter saved searches"
+              />
+
+              <select
+                className="saved-sort-select"
+                value={savedSort}
+                onChange={(event) =>
+                  setSavedSort(
+                    event.target.value,
+                  )
+                }
+                aria-label="Sort saved searches"
+              >
+                <option value="newest">
+                  Newest first
+                </option>
+                <option value="oldest">
+                  Oldest first
+                </option>
+                <option value="title">
+                  Role A to Z
+                </option>
+              </select>
+
+              <span className="saved-result-count">
+                {savedSearches.length} of{' '}
+                {searchHistory.length}
+              </span>
+
+            </div>
+
+            {savedSearches.length === 0 ? (
+
+              <p className="history-empty">
+                No saved searches match
+                &ldquo;{savedFilter}&rdquo;.
+              </p>
+
+            ) : (
+
+              <ul className="saved-list">
+
+                {savedSearches.map((entry) => (
+
+                  <li
+                    key={entry.searchedAt}
+                    className="saved-card"
+                  >
+
+                    <div className="saved-card-main">
+
+                      <span
+                        className={`saved-card-type${
+                          entry.generalQuery
+                            ? ' is-text'
+                            : ''
+                        }`}
+                      >
+                        {entry.generalQuery
+                          ? 'Text search'
+                          : 'Detailed search'}
+                      </span>
+
+                      <h3>
+                        {entry.generalQuery ||
+                          entry.jobTitle}
+                      </h3>
+
+                      {!entry.generalQuery && (
+                        <ul className="candidate-facts">
+
+                          <li>
+                            📍 {entry.location}
+                          </li>
+
+                          <li>
+                            ⏱ {entry.experience}{' '}
+                            {Number(
+                              entry.experience,
+                            ) === 1
+                              ? 'yr'
+                              : 'yrs'}
+                            +
+                          </li>
+
+                          {entry.skills
+                            .split(',')
+                            .map((skill) =>
+                              skill.trim(),
+                            )
+                            .filter(Boolean)
+                            .map((skill) => (
+                              <li
+                                className="is-match"
+                                key={skill}
+                              >
+                                {skill}
+                              </li>
+                            ))}
+
+                        </ul>
+                      )}
+
+                      <time
+                        className="saved-card-date"
+                        dateTime={
+                          entry.searchedAt
+                        }
+                      >
+                        {formatSearchDate(
+                          entry.searchedAt,
+                        )}
+                      </time>
+
+                    </div>
+
+                    <div className="saved-card-actions">
+
+                      <button
+                        className="rerun-search-button"
+                        type="button"
+                        onClick={() =>
+                          handleRerunSearch(
+                            entry,
+                          )
+                        }
+                      >
+                        Rerun search
+                      </button>
+
+                      <button
+                        className="delete-search-button"
+                        type="button"
+                        onClick={() =>
+                          handleDeleteHistoryEntry(
+                            entry,
+                          )
+                        }
+                        aria-label={`Delete saved search ${
+                          entry.generalQuery ||
+                          entry.jobTitle
+                        }`}
+                      >
+                        Delete
+                      </button>
+
+                    </div>
+
+                  </li>
+
+                ))}
+
+              </ul>
+
+            )}
+
+          </>
 
         )}
 
