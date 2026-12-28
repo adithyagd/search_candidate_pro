@@ -5,10 +5,20 @@ import employee1 from './assets/employee1_top.png'
 import employee2 from './assets/employee2_main.png'
 import employee3 from './assets/employee3_left.png'
 import talentScoutLogo from './assets/talentscout-logo.png'
+import companyGrowthLogo from './assets/company-growth.png'
+import companyLayersLogo from './assets/company-layers.png'
+import companyHealthLogo from './assets/company-health.png'
 import {
+  DEFAULT_CANDIDATE_SOURCES,
+  EMPLOYEE_SIZE_OPTIONS,
+  buildCompanyPlan,
   buildSearchPlan,
   getProfileKey,
-  isLinkedInProfileUrl,
+  isCandidateProfileUrl,
+  isLinkedInCompanyUrl,
+  MIN_PROFILE_TARGET,
+  normalizeCandidateSources,
+  rankCompanies,
   rankProfiles,
 } from './candidateSearch.js'
 
@@ -20,6 +30,35 @@ const GOOGLE_RESULT_TIMEOUT = 8000
 let googleScriptPromise
 let googleResultsElement
 let activeGoogleResultsHandler
+
+function interleavePortalProfiles(profiles) {
+  const exact = profiles.filter((profile) => !profile.related)
+  if (exact.length === profiles.length) return interleaveBySource(profiles)
+  return [
+    ...interleaveBySource(exact),
+    ...interleaveBySource(profiles.filter((profile) => profile.related)),
+  ]
+}
+
+function interleaveBySource(profiles) {
+  const groups = new Map()
+  for (const profile of profiles) {
+    const source = profile.source || 'linkedin'
+    if (!groups.has(source)) groups.set(source, [])
+    groups.get(source).push(profile)
+  }
+  if (groups.size < 2) return profiles
+  const queues = [...groups.values()]
+  const mixed = []
+  let index = 0
+  while (mixed.length < profiles.length) {
+    for (const queue of queues) {
+      if (index < queue.length) mixed.push(queue[index])
+    }
+    index += 1
+  }
+  return mixed
+}
 
 function getGoogleSearchApi() {
   return window.google?.search?.cse?.element
@@ -281,14 +320,39 @@ const MATCH_FILTER_MIN_SCORE = {
   strong: STRONG_MATCH_SCORE,
 }
 
-const MAX_PROFILE_COUNT = 250
+const MAX_PROFILE_COUNT = 1500
 const MAX_PAGES_PER_QUERY = 10
-const GOOGLE_PAGE_DELAY = 500
-const GOOGLE_PAGE_STALL_TIMEOUT = 7000
-const CURSOR_WAIT_ATTEMPTS = 8
-const CURSOR_WAIT_INTERVAL = 200
+const GOOGLE_RESULTS_PER_PAGE = 20
+const GOOGLE_PAGE_DELAY = 400
+const GOOGLE_PAGE_STALL_TIMEOUT = 6000
+const GOOGLE_RESULTS_SETTLE = 300
+const GOOGLE_CAPTCHA_POLL = 1000
+const GOOGLE_CAPTCHA_WAIT_LIMIT = 5 * 60 * 1000
+const CURSOR_WAIT_ATTEMPTS = 10
+const CURSOR_WAIT_INTERVAL = 150
 
-function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
+// Checked by presence: the widget is hidden once profiles show, so the check can have no size.
+function isGoogleCaptchaShowing(containerId) {
+  return Boolean(
+    document.getElementById(containerId)?.querySelector('.gs-captcha-wrapper, .gs-captcha-outer-wrapper'),
+  )
+}
+
+const NO_RELATED_QUERIES = []
+
+function GoogleSearchResults({
+  queries,
+  relatedQueries = NO_RELATED_QUERIES,
+  minimumCount = 0,
+  extraCount = 0,
+  onCollectingChange,
+  isVisible,
+  onResultsChange,
+  kind = 'profile',
+}) {
+  const isCompanySearch = kind === 'company'
+  const nounSingular = isCompanySearch ? 'company' : 'profile'
+  const nounPlural = isCompanySearch ? 'companies' : 'profiles'
   const reactId = useId().replaceAll(':', '')
   const containerId = `talentxray-google-results-${reactId}`
 
@@ -298,17 +362,31 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
   const [isCollecting, setIsCollecting] = useState(false)
   const [useGoogleFallback, setUseGoogleFallback] = useState(false)
   const [hasResults, setHasResults] = useState(false)
+  const [captchaShowing, setCaptchaShowing] = useState(false)
 
   const queriesKey = queries.join('\n')
+  const relatedKey = relatedQueries.join('\n')
+  const extraCountRef = useRef(extraCount)
+  useEffect(() => {
+    extraCountRef.current = extraCount
+  }, [extraCount])
+  useEffect(() => {
+    onCollectingChange?.(isCollecting)
+  }, [isCollecting, onCollectingChange])
 
   const googleUrl = `https://www.google.com/search?q=${encodeURIComponent(
     queries[0] ?? '',
   )}`
 
   useEffect(() => {
-    const queryList = queriesKey.split('\n').filter(Boolean)
+    const exactQueries = queriesKey.split('\n').filter(Boolean)
+    const queryList = [...exactQueries, ...relatedKey.split('\n').filter(Boolean)]
+    const exactQueryCount = exactQueries.length
+    const reachedMinimum = () => (
+      collectedByKey.size + extraCountRef.current >= minimumCount
+    )
 
-    if (queryList.length === 0 || !isVisible) {
+    if (exactQueries.length === 0 || !isVisible) {
       return undefined
     }
 
@@ -318,32 +396,48 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
     let resultsSettleTimeoutId
     let nextPageTimeoutId
     let stallTimeoutId
+    let captchaPollId
+    let captchaStartedAt = 0
 
     let queryIndex = 0
     let currentPage = 1
     let activeQuery = queryList[0]
     let pageHandled = false
     let lastPageSignature = ''
+    let pagesWithoutNewProfiles = 0
     const collectedByKey = new Map()
 
     const reportProgress = () => {
       const total = collectedByKey.size
+      const phase = queryIndex >= exactQueryCount ? ' (related searches)' : ''
       setStatus(
-        `Searching strategy ${queryIndex + 1} of ${queryList.length}, page ${currentPage} — ${total} unique profile${total === 1 ? '' : 's'} found so far...`,
+        `Searching strategy ${queryIndex + 1} of ${queryList.length}${phase}, page ${currentPage} — ${total} unique ${total === 1 ? nounSingular : nounPlural} found so far...`,
       )
     }
 
-    const finishCollection = () => {
+    const clearCaptcha = () => {
+      captchaStartedAt = 0
+      setCaptchaShowing(false)
+    }
+
+    const finishCollection = (reason = '') => {
       if (!active) return
       window.clearTimeout(stallTimeoutId)
+      window.clearTimeout(captchaPollId)
+      setCaptchaShowing(false)
       setIsCollecting(false)
       const total = collectedByKey.size
-      if (total > 0) {
+      if (reason === 'captcha') {
         setStatus(
-          `Search complete: ${total} unique LinkedIn profile${total === 1 ? '' : 's'} found across ${queryIndex + 1} search strateg${queryIndex === 0 ? 'y' : 'ies'}, ranked by how well they match your requirements.`,
+          `Google's robot check was not completed, so LinkedIn collection stopped at ${total} ${total === 1 ? nounSingular : nounPlural}. Run the search again and tick "I'm not a robot" when Google asks.`,
+        )
+        if (total === 0) onResultsChange([])
+      } else if (total > 0) {
+        setStatus(
+          `Search complete: ${total} unique ${isCompanySearch ? '' : 'LinkedIn '}${total === 1 ? nounSingular : nounPlural} found across ${queryIndex + 1} search strateg${queryIndex === 0 ? 'y' : 'ies'}, ranked by how well they match your requirements.`,
         )
       } else {
-        setStatus('Google returned no profiles for this search.')
+        setStatus(`Google returned no ${nounPlural} for this search.`)
         onResultsChange([])
       }
     }
@@ -355,9 +449,52 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
         if (!active) return
         trigger()
         reportProgress()
-        window.clearTimeout(stallTimeoutId)
-        stallTimeoutId = window.setTimeout(moveToNextQuery, GOOGLE_PAGE_STALL_TIMEOUT)
+        startStallTimer()
       }, GOOGLE_PAGE_DELAY)
+    }
+
+    // A robot check returns an empty page; wait for the user instead of skipping the query.
+    const waitForCaptcha = () => {
+      if (!active) return
+      window.clearTimeout(stallTimeoutId)
+      window.clearTimeout(captchaPollId)
+      if (!captchaStartedAt) {
+        captchaStartedAt = Date.now()
+        setCaptchaShowing(true)
+        document.getElementById(containerId)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+      const total = collectedByKey.size
+      setStatus(
+        `Google wants to confirm you are not a robot. Tick "I'm not a robot" in the Google popup and the search continues automatically — ${total} unique ${total === 1 ? nounSingular : nounPlural} found so far.`,
+      )
+      captchaPollId = window.setTimeout(() => {
+        if (!active) return
+        if (isGoogleCaptchaShowing(containerId)) {
+          if (Date.now() - captchaStartedAt > GOOGLE_CAPTCHA_WAIT_LIMIT) {
+            finishCollection('captcha')
+          } else {
+            waitForCaptcha()
+          }
+          return
+        }
+        clearCaptcha()
+        reportProgress()
+        startStallTimer()
+      }, GOOGLE_CAPTCHA_POLL)
+    }
+
+    const handleStall = () => {
+      if (!active) return
+      if (isGoogleCaptchaShowing(containerId)) {
+        waitForCaptcha()
+        return
+      }
+      moveToNextQuery()
+    }
+
+    function startStallTimer() {
+      window.clearTimeout(stallTimeoutId)
+      stallTimeoutId = window.setTimeout(handleStall, GOOGLE_PAGE_STALL_TIMEOUT)
     }
 
     const moveToNextQuery = () => {
@@ -365,8 +502,11 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
       queryIndex += 1
       currentPage = 1
       lastPageSignature = ''
+      pagesWithoutNewProfiles = 0
 
+      const skipRelated = queryIndex >= exactQueryCount && reachedMinimum()
       if (
+        !skipRelated &&
         queryIndex < queryList.length &&
         typeof elementRef.current?.execute === 'function'
       ) {
@@ -433,7 +573,11 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
       )
 
       const pageProfiles = profiles
-        .filter((profile) => isLinkedInProfileUrl(profile.url))
+        .filter((profile) => (
+          isCompanySearch
+            ? isLinkedInCompanyUrl(profile.url)
+            : isCandidateProfileUrl(profile.url)
+        ))
         .map((profile) => ({
           ...profile,
           photoUrl:
@@ -449,11 +593,14 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
 
       if (!pageSignature) return false
 
+      let newProfileCount = 0
+      const isRelatedQuery = queryIndex >= exactQueryCount
       for (const profile of pageProfiles) {
         const key = getProfileKey(profile.url)
         const existing = collectedByKey.get(key)
         if (!existing) {
-          collectedByKey.set(key, profile)
+          collectedByKey.set(key, isRelatedQuery ? { ...profile, related: true } : profile)
+          newProfileCount += 1
         } else {
           collectedByKey.set(key, {
             ...existing,
@@ -476,8 +623,16 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
         pageHandled = true
         lastPageSignature = pageSignature
         window.clearTimeout(stallTimeoutId)
+        window.clearTimeout(captchaPollId)
+        clearCaptcha()
         reportProgress()
-        advance()
+        pagesWithoutNewProfiles = newProfileCount > 0 ? 0 : pagesWithoutNewProfiles + 1
+        // A first page with nothing new means this strategy repeats earlier ones.
+        if (pagesWithoutNewProfiles >= 2 || (currentPage === 1 && newProfileCount === 0)) {
+          moveToNextQuery()
+        } else {
+          advance()
+        }
       }
 
       return true
@@ -503,9 +658,18 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
         Array.isArray(results) &&
         !pageHandled
       ) {
-        pageHandled = true
         window.clearTimeout(stallTimeoutId)
-        moveToNextQuery()
+        window.clearTimeout(nextPageTimeoutId)
+        // Google draws the robot-check popup just after reporting the empty page.
+        nextPageTimeoutId = window.setTimeout(() => {
+          if (!active || pageHandled) return
+          if (isGoogleCaptchaShowing(containerId)) {
+            waitForCaptcha()
+            return
+          }
+          pageHandled = true
+          moveToNextQuery()
+        }, 800)
       }
     }
 
@@ -515,6 +679,7 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
       if (active) {
         setUseGoogleFallback(false)
         setHasResults(false)
+        setCaptchaShowing(false)
         setIsCollecting(true)
         setStatus(
           `Search submitted. Running ${queryList.length} search strateg${queryList.length === 1 ? 'y' : 'ies'} to collect matching profiles...`,
@@ -523,7 +688,7 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
     })
 
     resultTimeoutId = window.setTimeout(() => {
-      if (active && collectedByKey.size === 0) {
+      if (active && collectedByKey.size === 0 && !isGoogleCaptchaShowing(containerId)) {
         setUseGoogleFallback(true)
         setStatus(
           'Google results did not load here. Open the search directly in Google.',
@@ -546,6 +711,7 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
           api.render({
             div: containerId,
             tag: 'searchresults-only',
+            attributes: { resultSetSize: GOOGLE_RESULTS_PER_PAGE },
           })
 
           const renderedElements = Object.values(
@@ -580,7 +746,7 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
             window.clearTimeout(resultsSettleTimeoutId)
             resultsSettleTimeoutId = window.setTimeout(() => {
               publishProfiles(readRenderedGoogleProfiles(container))
-            }, 500)
+            }, GOOGLE_RESULTS_SETTLE)
           })
           resultsObserver.observe(container, {
             childList: true,
@@ -590,11 +756,11 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
 
           resultsSettleTimeoutId = window.setTimeout(() => {
             publishProfiles(readRenderedGoogleProfiles(container))
-          }, 500)
+          }, GOOGLE_RESULTS_SETTLE)
         }
 
         element.execute(activeQuery)
-        stallTimeoutId = window.setTimeout(moveToNextQuery, GOOGLE_PAGE_STALL_TIMEOUT)
+        startStallTimer()
       })
       .catch(() => {
         if (!active) return
@@ -616,6 +782,7 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
       window.clearTimeout(resultsSettleTimeoutId)
       window.clearTimeout(nextPageTimeoutId)
       window.clearTimeout(stallTimeoutId)
+      window.clearTimeout(captchaPollId)
       resultsObserver?.disconnect()
 
       if (
@@ -624,7 +791,7 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
         activeGoogleResultsHandler = null
       }
     }
-  }, [containerId, isVisible, onResultsChange, queriesKey])
+  }, [containerId, isCompanySearch, isVisible, minimumCount, nounPlural, nounSingular, onResultsChange, queriesKey, relatedKey])
 
   if (!GOOGLE_SEARCH_ENGINE_ID.trim()) {
     return (
@@ -653,7 +820,7 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
 
           <div>
             <strong>
-              Candidate results are not available in this page
+              {isCompanySearch ? 'Company' : 'Candidate'} results are not available in this page
             </strong>
 
             <p>
@@ -676,8 +843,8 @@ function GoogleSearchResults({ queries, isVisible, onResultsChange }) {
       ) : (
         <div
           id={containerId}
-          className={`google-search-widget${hasResults ? ' has-dashboard-results' : ''}`}
-          aria-hidden={hasResults}
+          className={`google-search-widget${hasResults && !captchaShowing ? ' has-dashboard-results' : ''}${captchaShowing ? ' is-captcha' : ''}`}
+          aria-hidden={hasResults && !captchaShowing}
         />
       )}
 
@@ -737,6 +904,265 @@ function parseSkills(value) {
   return [...uniqueSkills.values()]
 }
 
+function normalizeTermList(values) {
+  if (!Array.isArray(values)) return []
+
+  const unique = new Map()
+
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+
+    const term = normalizeSearchTerm(value)
+    if (term && !unique.has(term.toLowerCase())) {
+      unique.set(term.toLowerCase(), term)
+    }
+  }
+
+  return [...unique.values()]
+}
+
+const MUST_INCLUDE_SUGGESTIONS = [
+  'SaaS',
+  'B2B',
+  'Enterprise',
+  'Series A',
+  'Series B',
+  'PLG',
+  'AI',
+  'FinTech',
+  'Cybersecurity',
+  'DevTools',
+  'Cloud',
+  'Outbound',
+  'HubSpot',
+  'Salesforce',
+  'Mid-Market',
+  'SMB',
+  'E-commerce',
+  'Healthcare',
+  'Logistics',
+  'MarTech',
+]
+
+const EXCLUDE_SUGGESTIONS = [
+  'recruiter',
+  'intern',
+  'student',
+  'consultant',
+  'freelance',
+  'assistant',
+  'seeking',
+  'looking for',
+  'retired',
+  'agency',
+  'advisor',
+  'board member',
+  'volunteer',
+  'contractor',
+]
+
+/** Chip-style list input: type a term, then press Enter, comma or "Add". */
+function TagInput({
+  name,
+  label,
+  hint,
+  placeholder,
+  icon,
+  values,
+  onChange,
+  suggestions = [],
+}) {
+  const [draft, setDraft] = useState('')
+  const [isOpen, setIsOpen] = useState(false)
+  const [highlight, setHighlight] = useState(-1)
+  const inputId = useId()
+  const listId = useId()
+
+  const draftLower = draft.trim().toLowerCase()
+  const selectedKeys = new Set(values.map((value) => value.toLowerCase()))
+  const options = suggestions.filter(
+    (option) =>
+      !selectedKeys.has(option.toLowerCase()) &&
+      option.toLowerCase().includes(draftLower),
+  )
+  const showOptions = isOpen && options.length > 0
+
+  function chooseOption(option) {
+    onChange(name, normalizeTermList([...values, option]))
+    setDraft('')
+    setHighlight(-1)
+  }
+
+  function commitDraft() {
+    const additions = draft
+      .split(',')
+      .map(normalizeSearchTerm)
+      .filter(Boolean)
+
+    if (additions.length === 0) {
+      setDraft('')
+      return
+    }
+
+    onChange(name, normalizeTermList([...values, ...additions]))
+    setDraft('')
+  }
+
+  function handleKeyDown(event) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (options.length > 0) {
+        event.preventDefault()
+        setIsOpen(true)
+
+        const step = event.key === 'ArrowDown' ? 1 : -1
+        setHighlight((current) =>
+          (current + step + options.length) % options.length,
+        )
+      }
+      return
+    }
+
+    if (event.key === 'Escape') {
+      setIsOpen(false)
+      return
+    }
+
+    if (
+      event.key === 'Enter' &&
+      showOptions &&
+      options[highlight]
+    ) {
+      event.preventDefault()
+      chooseOption(options[highlight])
+      return
+    }
+
+    if (event.key === 'Enter' || event.key === ',') {
+      if (draft.trim() || event.key === ',') {
+        event.preventDefault()
+        commitDraft()
+      }
+      return
+    }
+
+    if (event.key === 'Backspace' && !draft && values.length > 0) {
+      onChange(name, values.slice(0, -1))
+    }
+  }
+
+  return (
+    <div className="tag-field">
+
+      <label
+        className="tag-field-label"
+        htmlFor={inputId}
+      >
+        <span
+          className="tag-field-icon"
+          aria-hidden="true"
+        >
+          {icon}
+        </span>
+
+        {label}
+      </label>
+
+      <div className="tag-field-box">
+
+        <div className="tag-field-body">
+
+          {values.map((value) => (
+            <span
+              className="tag-chip"
+              key={value}
+            >
+              {value}
+
+              <button
+                type="button"
+                aria-label={`Remove ${value}`}
+                onClick={() =>
+                  onChange(
+                    name,
+                    values.filter((item) => item !== value),
+                  )
+                }
+              >
+                ×
+              </button>
+            </span>
+          ))}
+
+          <input
+            id={inputId}
+            type="text"
+            value={draft}
+            placeholder={values.length === 0 ? placeholder : ''}
+            autoComplete="off"
+            role={suggestions.length > 0 ? 'combobox' : undefined}
+            aria-expanded={suggestions.length > 0 ? showOptions : undefined}
+            aria-controls={suggestions.length > 0 ? listId : undefined}
+            onChange={(event) => {
+              setDraft(event.target.value)
+              setIsOpen(true)
+              setHighlight(-1)
+            }}
+            onFocus={() => setIsOpen(true)}
+            onClick={() => setIsOpen(true)}
+            onKeyDown={handleKeyDown}
+            onBlur={() => {
+              setIsOpen(false)
+              setHighlight(-1)
+              commitDraft()
+            }}
+          />
+
+        </div>
+
+        <button
+          className="tag-field-add"
+          type="button"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={commitDraft}
+        >
+          Add
+        </button>
+
+        {showOptions && (
+          <ul
+            className="tag-suggestions"
+            id={listId}
+            role="listbox"
+            aria-label={`${label} suggestions`}
+          >
+            {options.map((option, index) => (
+              <li
+                key={option}
+                role="option"
+                aria-selected={index === highlight}
+                className={index === highlight ? 'is-highlighted' : ''}
+                onMouseDown={(event) => {
+                  event.preventDefault()
+                  chooseOption(option)
+                }}
+                onMouseEnter={() => setHighlight(index)}
+              >
+                {option}
+              </li>
+            ))}
+          </ul>
+        )}
+
+      </div>
+
+      <p className="tag-field-hint">
+        {hint}
+      </p>
+
+    </div>
+  )
+}
+
 function pushCandidatesPage() {
   window.history.pushState(
     null,
@@ -749,7 +1175,42 @@ function pushCandidatesPage() {
    EMPLOYEE NETWORK
    ========================================================= */
 
-function CandidateNetwork() {
+const NETWORK_CARDS = {
+  candidates: {
+    main: { name: 'Arjun Mehta', role: 'Senior Sales Manager', label: '98% profile match' },
+    top: { name: 'Priya Nair', role: 'Product Lead' },
+    left: { name: 'Meera Iyer', role: 'HR Director' },
+  },
+  companies: {
+    main: { name: 'Northwind Labs', role: 'SaaS · 201-500 employees', label: '96% company match', logo: companyLayersLogo },
+    top: { name: 'Brightpath', role: 'FinTech', logo: companyGrowthLogo },
+    left: { name: 'Orbit Health', role: 'HealthTech', logo: companyHealthLogo },
+  },
+}
+
+function NetworkAvatar({ photo, logo, className }) {
+  if (logo) {
+    return (
+      <img
+        src={logo}
+        alt=""
+        className="company-logo"
+      />
+    )
+  }
+
+  return (
+    <img
+      src={photo}
+      alt=""
+      className={className}
+    />
+  )
+}
+
+function CandidateNetwork({ variant = 'candidates' }) {
+  const cards = NETWORK_CARDS[variant] ?? NETWORK_CARDS.candidates
+
   return (
     <div
       className="talent-visual"
@@ -775,20 +1236,20 @@ function CandidateNetwork() {
       <div className="talent-card talent-card-main">
 
         <div className="employee-photo-wrap main-photo-wrap">
-          <img
-            src={employee2}
-            alt=""
+          <NetworkAvatar
+            photo={employee2}
+            logo={cards.main.logo}
             className="employee-photo employee-photo-main"
           />
         </div>
 
         <div className="talent-details">
-          <strong>Arjun Mehta</strong>
-          <span>Senior Sales Manager</span>
+          <strong>{cards.main.name}</strong>
+          <span>{cards.main.role}</span>
           <div className="match-meter">
             <span className="match-meter-fill"></span>
           </div>
-          <em className="match-label">98% profile match</em>
+          <em className="match-label">{cards.main.label}</em>
         </div>
 
         <div className="verified">
@@ -804,16 +1265,16 @@ function CandidateNetwork() {
       <div className="talent-card talent-card-top">
 
         <div className="employee-photo-wrap">
-          <img
-            src={employee1}
-            alt=""
+          <NetworkAvatar
+            photo={employee1}
+            logo={cards.top.logo}
             className="employee-photo"
           />
         </div>
 
         <div className="talent-details talent-details-compact">
-          <strong>Priya Nair</strong>
-          <span>Product Lead</span>
+          <strong>{cards.top.name}</strong>
+          <span>{cards.top.role}</span>
         </div>
 
       </div>
@@ -825,16 +1286,16 @@ function CandidateNetwork() {
       <div className="talent-card talent-card-left">
 
         <div className="employee-photo-wrap">
-          <img
-            src={employee3}
-            alt=""
+          <NetworkAvatar
+            photo={employee3}
+            logo={cards.left.logo}
             className="employee-photo"
           />
         </div>
 
         <div className="talent-details talent-details-compact">
-          <strong>Meera Iyer</strong>
-          <span>HR Director</span>
+          <strong>{cards.left.name}</strong>
+          <span>{cards.left.role}</span>
         </div>
 
       </div>
@@ -909,6 +1370,325 @@ function CandidateNetwork() {
 }
 
 /* =========================================================
+   DYNAMIC GREETING
+   ========================================================= */
+
+function getGreeting(date = new Date()) {
+  const hour = date.getHours()
+
+  if (hour >= 5 && hour < 12) {
+    return { text: 'Good Morning', period: 'morning' }
+  }
+
+  if (hour >= 12 && hour < 17) {
+    return { text: 'Good Afternoon', period: 'afternoon' }
+  }
+
+  if (hour >= 17 && hour < 21) {
+    return { text: 'Good Evening', period: 'evening' }
+  }
+
+  return { text: 'Good Night', period: 'night' }
+}
+
+function GreetingIcon({ period }) {
+  const uid = useId().replace(/:/g, '')
+  const id = (name) => `${name}-${uid}`
+  const ref = (name) => `url(#${id(name)})`
+
+  if (period === 'night') {
+    return (
+      <svg viewBox="0 0 64 64" className="greeting-art" aria-hidden="true">
+        <defs>
+          <radialGradient id={id('glow')} cx="50%" cy="50%" r="50%">
+            <stop offset="0" stopColor="#c7d2fe" stopOpacity="0.55" />
+            <stop offset="1" stopColor="#6366f1" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={id('sky')} cx="35%" cy="25%" r="90%">
+            <stop offset="0" stopColor="#4b4fa8" />
+            <stop offset="1" stopColor="#14163a" />
+          </radialGradient>
+          <linearGradient id={id('moon')} x1="15%" y1="10%" x2="85%" y2="95%">
+            <stop offset="0" stopColor="#fffdf2" />
+            <stop offset="0.5" stopColor="#e3e8fb" />
+            <stop offset="1" stopColor="#8f9bd8" />
+          </linearGradient>
+        </defs>
+
+        <circle cx="32" cy="32" r="30" fill={ref('sky')} />
+        <circle cx="32" cy="32" r="30" fill={ref('glow')} />
+        <circle
+          cx="32"
+          cy="32"
+          r="29.500"
+          fill="none"
+          stroke="#a5b4fc"
+          strokeOpacity="0.45"
+        />
+
+        <path
+          d="M45 40.5A17 17 0 0 1 25.5 14a17 17 0 1 0 19.5 26.5Z"
+          fill={ref('moon')}
+          stroke="#aab4ea"
+          strokeWidth="0.6"
+        />
+        <circle cx="26" cy="38" r="2.6" fill="#8f9bd8" opacity="0.45" />
+        <circle cx="33" cy="45" r="1.8" fill="#8f9bd8" opacity="0.4" />
+        <circle cx="21" cy="29" r="1.5" fill="#8f9bd8" opacity="0.35" />
+        <path
+          d="M24 17c3-3 7-4.500 11-4"
+          stroke="#fff"
+          strokeWidth="1.600"
+          strokeLinecap="round"
+          fill="none"
+          opacity="0.75"
+        />
+
+        <g fill="#fff7c2" className="greeting-stars">
+          <path d="M48 14l1.200 3 3 1.200-3 1.200L48 22.400l-1.200-3-3-1.200 3-1.200Z" />
+          <circle cx="52" cy="32" r="1.300" />
+          <circle cx="44" cy="50" r="1" />
+        </g>
+      </svg>
+    )
+  }
+
+  if (period === 'evening') {
+    return (
+      <svg viewBox="0 0 64 64" className="greeting-art" aria-hidden="true">
+        <defs>
+          <radialGradient id={id('glow')} cx="50%" cy="58%" r="50%">
+            <stop offset="0" stopColor="#ffb25a" stopOpacity="0.75" />
+            <stop offset="1" stopColor="#ff6a3d" stopOpacity="0" />
+          </radialGradient>
+          <radialGradient id={id('sun')} cx="40%" cy="32%" r="75%">
+            <stop offset="0" stopColor="#fff1b8" />
+            <stop offset="0.35" stopColor="#ffb13b" />
+            <stop offset="1" stopColor="#e23d2a" />
+          </radialGradient>
+          <linearGradient id={id('sea')} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stopColor="#ff9a4d" />
+            <stop offset="1" stopColor="#7a2d6b" />
+          </linearGradient>
+          <clipPath id={id('clip')}>
+            <rect x="0" y="0" width="64" height="40" />
+          </clipPath>
+        </defs>
+
+        <circle cx="32" cy="36" r="30" fill={ref('glow')} />
+
+        <g clipPath={ref('clip')}>
+          <circle cx="32" cy="38" r="15" fill={ref('sun')} />
+          <ellipse cx="26" cy="29" rx="5" ry="3" fill="#fff" opacity="0.4" />
+        </g>
+
+        <rect x="6" y="40" width="52" height="16" rx="3" fill={ref('sea')} opacity="0.9" />
+        <g stroke="#ffe3b0" strokeLinecap="round" opacity="0.85">
+          <path d="M22 44.500h20" strokeWidth="2" />
+          <path d="M26 49h12" strokeWidth="1.800" />
+          <path d="M29 53h6" strokeWidth="1.600" />
+        </g>
+
+        <g stroke="#ffcf8a" strokeWidth="2.400" strokeLinecap="round">
+          <path d="M32 9v5" />
+          <path d="M12 20l3.500 3.500" />
+          <path d="M52 20l-3.500 3.500" />
+          <path d="M6 33h5M53 33h5" />
+        </g>
+      </svg>
+    )
+  }
+
+  return (
+    <svg viewBox="0 0 64 64" className="greeting-art" aria-hidden="true">
+      <defs>
+        <radialGradient id={id('glow')} cx="50%" cy="50%" r="50%">
+          <stop offset="0" stopColor="#fff3a8" stopOpacity="0.85" />
+          <stop offset="0.55" stopColor="#ffc233" stopOpacity="0.35" />
+          <stop offset="1" stopColor="#ff9500" stopOpacity="0" />
+        </radialGradient>
+        <radialGradient id={id('sun')} cx="38%" cy="32%" r="78%">
+          <stop offset="0" stopColor="#fffbd0" />
+          <stop offset="0.3" stopColor="#ffe14d" />
+          <stop offset="0.75" stopColor="#ffa91f" />
+          <stop offset="1" stopColor="#f07800" />
+        </radialGradient>
+        <linearGradient id={id('ray')} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#ffd84a" />
+          <stop offset="1" stopColor="#ff9a10" />
+        </linearGradient>
+      </defs>
+
+      <circle cx="32" cy="32" r="31" fill={ref('glow')} />
+
+      <g className="greeting-rays">
+        {Array.from({ length: 12 }, (_, index) => (
+          <path
+            key={index}
+            d="M32 3.500l3.200 8.500h-6.400Z"
+            fill={ref('ray')}
+            transform={`rotate(${index * 30} 32 32)`}
+          />
+        ))}
+      </g>
+
+      <circle cx="32" cy="32" r="14.500" fill={ref('sun')} />
+      <circle
+        cx="32"
+        cy="32"
+        r="14.500"
+        fill="none"
+        stroke="#fff3b0"
+        strokeOpacity="0.55"
+        strokeWidth="1"
+      />
+      <ellipse
+        cx="26.500"
+        cy="25.500"
+        rx="6"
+        ry="3.600"
+        fill="#fff"
+        opacity="0.55"
+        transform="rotate(-30 26.500 25.500)"
+      />
+    </svg>
+  )
+}
+
+function Greeting({ label }) {
+  const [greeting, setGreeting] = useState(() => getGreeting())
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setGreeting((current) => {
+        const next = getGreeting()
+
+        return next.text === current.text ? current : next
+      })
+    }, 30000)
+
+    return () => window.clearInterval(timer)
+  }, [])
+
+  return (
+    <p className={`eyebrow greeting greeting-${greeting.period}`}>
+      <span className="greeting-icon">
+        <GreetingIcon period={greeting.period} />
+      </span>
+
+      <span className="greeting-text" key={greeting.text}>
+        {greeting.text}
+      </span>
+
+      <span className="greeting-label">
+        {label}
+      </span>
+    </p>
+  )
+}
+
+/* =========================================================
+   COMPANY SCAN (companies hero: scrolling company chips
+   with a moving magnifier that highlights matches)
+   ========================================================= */
+
+const SCAN_COMPANIES = [
+  { name: 'Brightpath', type: 'FinTech', icon: 'growth' },
+  { name: 'Orbit Health', type: 'HealthTech', icon: 'health' },
+  { name: 'Cartly', type: 'E-commerce', icon: 'shop' },
+  { name: 'Northwind Labs', type: 'SaaS', icon: 'layers' },
+  { name: 'Brainbox', type: 'EdTech', icon: 'edu' },
+  { name: 'Paynest', type: 'FinTech', icon: 'growth' },
+  { name: 'Vitacare', type: 'HealthTech', icon: 'health' },
+  { name: 'Finoya', type: 'FinTech', icon: 'growth' },
+  { name: 'Learnly', type: 'EdTech', icon: 'edu' },
+  { name: 'Ledgerly', type: 'FinTech', icon: 'growth' },
+  { name: 'Medilink', type: 'HealthTech', icon: 'health' },
+  { name: 'Shopwise', type: 'E-commerce', icon: 'shop' },
+]
+
+const SCAN_ROWS = [0, 3, 6, 9, 2].map((start, index) => ({
+  key: index,
+  reverse: index % 2 === 1,
+  duration: 62 + index * 7,
+  items: Array.from({ length: 8 }, (_, step) =>
+    SCAN_COMPANIES[(start + step) % SCAN_COMPANIES.length],
+  ),
+}))
+
+const SCAN_ICON_LOGOS = {
+  growth: companyGrowthLogo,
+  health: companyHealthLogo,
+  layers: companyLayersLogo,
+}
+
+function ScanIcon({ icon }) {
+  if (SCAN_ICON_LOGOS[icon]) {
+    return <img src={SCAN_ICON_LOGOS[icon]} alt="" />
+  }
+
+  return (
+    <svg viewBox="0 0 24 24">
+      {icon === 'edu' ? (
+        <>
+          <path d="M2 9.5 12 5l10 4.5-10 4.5L2 9.5Z" />
+          <path d="M6.5 12v4c0 1.2 2.5 2.5 5.5 2.5s5.5-1.3 5.5-2.5v-4" />
+        </>
+      ) : (
+        <>
+          <path d="M5 8h14l-1 12H6L5 8Z" />
+          <path d="M9 8V7a3 3 0 0 1 6 0v1" />
+        </>
+      )}
+    </svg>
+  )
+}
+
+function ScanLayer({ className }) {
+  return (
+    <div className={`scan-layer ${className}`}>
+      {SCAN_ROWS.map((row) => (
+        <div className="scan-row" key={row.key}>
+          <div
+            className={`scan-track${row.reverse ? ' is-reverse' : ''}`}
+            style={{ animationDuration: `${row.duration}s` }}
+          >
+            {[...row.items, ...row.items].map((company, index) => (
+              <div
+                className="scan-chip"
+                data-icon={company.icon}
+                key={`${company.name}-${index}`}
+              >
+                <span className="scan-chip-icon">
+                  <ScanIcon icon={company.icon} />
+                </span>
+                <span className="scan-chip-text">
+                  <strong>{company.name}</strong>
+                  <em>{company.type}</em>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function CompanyScan() {
+  return (
+    <div className="company-scan" aria-hidden="true">
+      <ScanLayer className="scan-base" />
+      <ScanLayer className="scan-lit" />
+
+      <div className="scan-lens">
+        <span className="scan-pill">96% match found</span>
+      </div>
+    </div>
+  )
+}
+
+/* =========================================================
    SEARCH HISTORY
    ========================================================= */
 
@@ -923,9 +1703,16 @@ const EMPTY_CRITERIA = {
   location: '',
   experience: '0',
   generalQuery: '',
+  mustInclude: [],
+  excludeKeywords: [],
+  company: '',
+  companyScope: 'current',
+  sources: [...DEFAULT_CANDIDATE_SOURCES],
 }
 
 function getPageFromHash(hash) {
+  if (hash === '#companies') return 'companies'
+  if (hash === '#company-results') return 'company-results'
   if (hash === '#candidates') return 'candidates'
   if (hash === '#saved-searches') return 'saved'
   return 'home'
@@ -995,6 +1782,17 @@ function readSearchHistory() {
           typeof item.generalQuery === 'string'
             ? normalizeSearchTerm(item.generalQuery)
             : '',
+        mustInclude: normalizeTermList(item.mustInclude),
+        excludeKeywords: normalizeTermList(item.excludeKeywords),
+        company:
+          typeof item.company === 'string'
+            ? normalizeSearchTerm(item.company)
+            : '',
+        companyScope:
+          item.companyScope === 'previous'
+            ? 'previous'
+            : 'current',
+        sources: normalizeCandidateSources(item.sources),
         searchedAt: item.searchedAt,
       })
 
@@ -1032,6 +1830,23 @@ function getSearchHistoryKey(criteria) {
     normalizeSearchTerm(
       criteria.generalQuery || '',
     ).toLowerCase(),
+
+    ...['mustInclude', 'excludeKeywords'].map(
+      (field) =>
+        normalizeTermList(criteria[field])
+          .map((term) => term.toLowerCase())
+          .sort(),
+    ),
+
+    normalizeSearchTerm(
+      criteria.company || '',
+    ).toLowerCase(),
+
+    criteria.company
+      ? criteria.companyScope || 'current'
+      : '',
+
+    normalizeCandidateSources(criteria.sources).slice().sort(),
   ])
 }
 
@@ -1054,6 +1869,937 @@ function formatSearchDate(value) {
    MAIN APP
    ========================================================= */
 
+/* =========================================================
+   COMPANY SEARCH
+   ========================================================= */
+
+const COMPANY_TYPE_SUGGESTIONS = [
+  'Startup',
+  'SaaS',
+  'IT Services',
+  'Software Development',
+  'FinTech',
+  'E-commerce',
+  'Manufacturing',
+  'Healthcare',
+  'Education',
+  'Consulting',
+  'Staffing and Recruiting',
+  'Marketing and Advertising',
+  'Logistics',
+  'Banking',
+  'Real Estate',
+  'Telecommunications',
+]
+
+const EMPTY_COMPANY_CRITERIA = {
+  companyType: '',
+  location: '',
+  employeeSize: '',
+  generalQuery: '',
+  mustInclude: [],
+}
+
+const EMPTY_COMPANY_PLAN = { queries: [], requirements: null }
+
+/* Shared gradients/filters for the 3D navbar icons (rendered once). */
+function NavIconDefs() {
+  return (
+    <svg
+      width="0"
+      height="0"
+      aria-hidden="true"
+      focusable="false"
+      style={{ position: 'absolute' }}
+    >
+      <defs>
+        <linearGradient id="ni-roof" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#ff9f43" />
+          <stop offset="0.55" stopColor="#ea580c" />
+          <stop offset="1" stopColor="#9a3412" />
+        </linearGradient>
+
+        <linearGradient id="ni-wall" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#fff8e1" />
+          <stop offset="0.6" stopColor="#fcd98a" />
+          <stop offset="1" stopColor="#e9a93b" />
+        </linearGradient>
+
+        <linearGradient id="ni-door" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#c2742c" />
+          <stop offset="1" stopColor="#6b3410" />
+        </linearGradient>
+
+        <linearGradient id="ni-paper" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#ffffff" />
+          <stop offset="0.7" stopColor="#eef2f7" />
+          <stop offset="1" stopColor="#c9d3e0" />
+        </linearGradient>
+
+        <linearGradient id="ni-fold" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#ffe29a" />
+          <stop offset="1" stopColor="#f59e0b" />
+        </linearGradient>
+
+        <linearGradient id="ni-metal" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#f8fafc" />
+          <stop offset="0.45" stopColor="#9aa7b8" />
+          <stop offset="1" stopColor="#3b4656" />
+        </linearGradient>
+
+        <radialGradient id="ni-glass" cx="0.35" cy="0.3" r="0.85">
+          <stop offset="0" stopColor="#f0fbff" />
+          <stop offset="0.45" stopColor="#8fd3f7" />
+          <stop offset="1" stopColor="#1e7fc0" />
+        </radialGradient>
+
+        <linearGradient id="ni-handle" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#6b7686" />
+          <stop offset="1" stopColor="#1f2733" />
+        </linearGradient>
+
+        <linearGradient id="ni-book" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#ffe066" />
+          <stop offset="0.5" stopColor="#f59e0b" />
+          <stop offset="1" stopColor="#c2570a" />
+        </linearGradient>
+
+        <linearGradient id="ni-star" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#ffffff" />
+          <stop offset="1" stopColor="#ffe9b0" />
+        </linearGradient>
+      </defs>
+    </svg>
+  )
+}
+
+function NavIcon3D({ name }) {
+  return (
+    <svg
+      className="nav-icon-3d"
+      viewBox="0 0 32 32"
+      aria-hidden="true"
+    >
+      {name === 'home' && (
+        <>
+          <rect x="21" y="6" width="3.4" height="7" rx="0.8" fill="#b45309" />
+          <path d="M7 15.2 16 7.6l9 7.6v10.3A1.5 1.5 0 0 1 23.5 27h-15A1.5 1.5 0 0 1 7 25.5z" fill="url(#ni-wall)" stroke="#c98a1f" strokeWidth="0.6" />
+          <path d="M16 7.6 7 15.2v10.3A1.5 1.5 0 0 0 8.5 27H11V13.6z" fill="#ffffff" opacity="0.28" />
+          <path d="M13.4 27v-6.2a2.6 2.6 0 0 1 5.2 0V27z" fill="url(#ni-door)" />
+          <circle cx="17.2" cy="23.4" r="0.55" fill="#ffd89a" />
+          <path d="M3 16.4 16 5l13 11.4-2.3 2.4L16 9.4 5.3 18.8z" fill="url(#ni-roof)" stroke="#7c2d12" strokeWidth="0.5" strokeLinejoin="round" />
+          <path d="M5.6 15.9 16 6.8l10.4 9.1" fill="none" stroke="#ffd9a8" strokeWidth="0.9" strokeLinecap="round" opacity="0.7" />
+        </>
+      )}
+
+      {name === 'results' && (
+        <>
+          <path d="M6.5 3h11l6 6v15.5A2.5 2.5 0 0 1 21 27H9a2.5 2.5 0 0 1-2.5-2.5v-19A2.5 2.5 0 0 1 9 3z" fill="url(#ni-paper)" stroke="#aab6c6" strokeWidth="0.7" />
+          <path d="M17.5 3v4.8a1.2 1.2 0 0 0 1.2 1.2h4.8z" fill="url(#ni-fold)" />
+          <rect x="9.6" y="12" width="9" height="2" rx="1" fill="#f59e0b" />
+          <rect x="9.6" y="16" width="6" height="2" rx="1" fill="#cbd5e1" />
+          <rect x="9.6" y="20" width="4.5" height="2" rx="1" fill="#cbd5e1" />
+          <path d="m23.4 24.2 4.6 4.6" stroke="url(#ni-handle)" strokeWidth="3.4" strokeLinecap="round" />
+          <circle cx="20.2" cy="20.8" r="6.3" fill="url(#ni-metal)" />
+          <circle cx="20.2" cy="20.8" r="4.6" fill="url(#ni-glass)" />
+          <path d="M16.9 19.3a3.8 3.8 0 0 1 3-2.2" fill="none" stroke="#ffffff" strokeWidth="1.2" strokeLinecap="round" opacity="0.85" />
+        </>
+      )}
+
+      {name === 'saved' && (
+        <>
+          <path d="M8.5 3.5h15A2.5 2.5 0 0 1 26 6v22.5l-10.5-7L5 28.5V6a2.5 2.5 0 0 1 2.5-2.5z" fill="url(#ni-book)" stroke="#a24a08" strokeWidth="0.6" strokeLinejoin="round" />
+          <path d="M8.5 3.5H12v18.2L5 28.5V6a2.5 2.5 0 0 1 3.5-2.5z" fill="#ffffff" opacity="0.22" />
+          <path d="m16 8.8 1.9 3.9 4.2.6-3.05 3 .72 4.2L16 18.5l-3.77 2 .72-4.2-3.05-3 4.2-.6z" fill="url(#ni-star)" stroke="#c76a0b" strokeWidth="0.5" strokeLinejoin="round" />
+        </>
+      )}
+    </svg>
+  )
+}
+
+function SearchIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+    >
+      <circle
+        cx="10.8"
+        cy="10.8"
+        r="6.4"
+      />
+
+      <path d="m15.5 15.5 5 5" />
+    </svg>
+  )
+}
+
+const COMPANY_FEATURES = [
+  {
+    icon: '⚡',
+    title: 'Faster Prospecting',
+    text: 'Find the right companies faster',
+  },
+  {
+    icon: '♧',
+    title: 'Verified Companies',
+    text: 'Discover quality businesses',
+  },
+  {
+    icon: '◈',
+    title: 'Trusted Results',
+    text: 'Relevant search results',
+  },
+  {
+    icon: '◎',
+    title: 'Better Partnerships',
+    text: 'Grow your network',
+  },
+]
+
+function CompanySearch({ page }) {
+  const isResultsPage = page === 'company-results'
+
+  const [isSearching, setIsSearching] = useState(false)
+  const searchAnimationTimer = useRef(null)
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(searchAnimationTimer.current)
+    }
+  }, [])
+
+  const [criteria, setCriteria] = useState(EMPTY_COMPANY_CRITERIA)
+  const [plan, setPlan] = useState(EMPTY_COMPANY_PLAN)
+  const [results, setResults] = useState([])
+  const [matchFilter, setMatchFilter] = useState('all')
+  const [searchEnabled, setSearchEnabled] = useState(false)
+  const [message, setMessage] = useState('')
+  const [copyMessage, setCopyMessage] = useState('')
+
+  const rankedCompanies = useMemo(
+    () => rankCompanies(results, plan.requirements),
+    [results, plan.requirements],
+  )
+
+  const visibleCompanies = rankedCompanies.filter(
+    (company) => company.score >= (MATCH_FILTER_MIN_SCORE[matchFilter] ?? 0),
+  )
+
+  const strongCount = rankedCompanies.filter(
+    (company) => company.score >= STRONG_MATCH_SCORE,
+  ).length
+
+  function clearResults() {
+    setMessage('')
+    setCopyMessage('')
+    setPlan(EMPTY_COMPANY_PLAN)
+    setResults([])
+  }
+
+  function handleChange(event) {
+    const { name, value } = event.target
+
+    setCriteria((current) => ({ ...current, [name]: value }))
+    clearResults()
+  }
+
+  function handleListChange(name, values) {
+    setCriteria((current) => ({ ...current, [name]: values }))
+    clearResults()
+  }
+
+  function handleSubmit(event) {
+    event.preventDefault()
+
+    window.clearTimeout(searchAnimationTimer.current)
+    setIsSearching(true)
+    searchAnimationTimer.current = window.setTimeout(() => {
+      setIsSearching(false)
+    }, 900)
+
+    const companyType = normalizeSearchTerm(criteria.companyType)
+    const location = normalizeSearchTerm(criteria.location)
+    const generalQuery = normalizeSearchTerm(criteria.generalQuery)
+    const mustInclude = normalizeTermList(criteria.mustInclude)
+
+    if (
+      !companyType &&
+      !location &&
+      !generalQuery &&
+      !criteria.employeeSize &&
+      mustInclude.length === 0
+    ) {
+      setMessage(
+        'Enter a company type, location, employee size, keyword or general search.',
+      )
+      return
+    }
+
+    setMessage('')
+    setCopyMessage('')
+    setResults([])
+    setMatchFilter('all')
+    setPlan(
+      buildCompanyPlan({
+        generalQuery,
+        companyType,
+        location,
+        employeeSize: criteria.employeeSize,
+        mustInclude,
+      }),
+    )
+    setSearchEnabled(true)
+
+    window.location.hash = '#company-results'
+  }
+
+  function handleCopyQueries() {
+    const text = plan.queries.join('\n')
+
+    window.navigator.clipboard
+      ?.writeText(text)
+      .then(() => setCopyMessage('Queries copied.'))
+      .catch(() => setCopyMessage('Could not copy the queries.'))
+  }
+
+  const summaryTitle = normalizeSearchTerm(
+    criteria.generalQuery || criteria.companyType,
+  )
+
+  return (
+    <>
+
+      {/* =================================================
+          COMPANIES DASHBOARD
+          ================================================= */}
+
+      <div
+        className="page-content"
+        id="companies"
+        hidden={page !== 'companies'}
+      >
+
+        <section
+          className="intro"
+          aria-labelledby="company-page-title"
+        >
+
+          <div className="intro-copy-block">
+
+            <Greeting label="COMPANY DISCOVERY PLATFORM" />
+
+            <h1 id="company-page-title">
+
+              Find the right companies,
+
+              <br />
+
+              <em>faster.</em>
+
+            </h1>
+
+            <p className="intro-copy">
+              Search by company type, location,
+              keywords and employee size — all
+              in one place.
+            </p>
+
+          </div>
+
+          <div className="hero-visual company-hero-visual">
+
+            <CompanyScan />
+
+            <p className="hero-tagline">
+
+              BETTER LEADS.
+              <br />
+              SMARTER GROWTH.
+            </p>
+
+          </div>
+
+        </section>
+
+        <form
+          className="search-form"
+          id="company-search"
+          noValidate
+          onSubmit={handleSubmit}
+        >
+
+          <div className="field-grid company-field-grid">
+
+            <label className="field">
+
+              <span className="field-label">
+
+                <svg
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path d="M4 21V5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v16M14 10h5a1 1 0 0 1 1 1v10M3 21h18M8 8h2M8 12h2M8 16h2" />
+                </svg>
+
+                Company Type
+
+              </span>
+
+              <input
+                name="companyType"
+                type="text"
+                list="company-type-options"
+                placeholder="e.g. SaaS, Startup, IT Services"
+                value={criteria.companyType}
+                onChange={handleChange}
+              />
+
+              <datalist id="company-type-options">
+                {COMPANY_TYPE_SUGGESTIONS.map((suggestion) => (
+                  <option
+                    key={suggestion}
+                    value={suggestion}
+                  />
+                ))}
+              </datalist>
+
+            </label>
+
+            <label className="field">
+
+              <span className="field-label">
+
+                <svg
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path d="M19 10c0 5-7 12-7 12S5 15 5 10a7 7 0 1 1 14 0Z" />
+
+                  <circle
+                    cx="12"
+                    cy="10"
+                    r="2.3"
+                  />
+                </svg>
+
+                Location
+
+              </span>
+
+              <input
+                name="location"
+                type="text"
+                placeholder="e.g. Bangalore"
+                value={criteria.location}
+                onChange={handleChange}
+              />
+
+            </label>
+
+            <label className="field">
+
+              <span className="field-label">
+
+                <svg
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="9"
+                    cy="8"
+                    r="3"
+                  />
+
+                  <path d="M3.5 20c.4-3.5 2.3-5.2 5.5-5.2s5.1 1.7 5.5 5.2M16 5.5a3 3 0 0 1 0 5.8M17 15c2.2.5 3.4 2.1 3.7 4.5" />
+                </svg>
+
+                Employee Size
+
+              </span>
+
+              <select
+                name="employeeSize"
+                value={criteria.employeeSize}
+                onChange={handleChange}
+              >
+                <option value="">Any size</option>
+
+                {EMPLOYEE_SIZE_OPTIONS.map((size) => (
+                  <option
+                    key={size}
+                    value={size}
+                  >
+                    {size} employees
+                  </option>
+                ))}
+              </select>
+
+            </label>
+
+            <button
+              className={`search-button${
+                isSearching ? ' is-searching' : ''
+              }`}
+              type="submit"
+              aria-busy={isSearching}
+            >
+
+              <SearchIcon />
+
+              Find Companies
+
+              <span aria-hidden="true">
+                →
+              </span>
+
+            </button>
+
+          </div>
+
+          <div className="refine-grid is-single">
+
+            <TagInput
+              name="mustInclude"
+              label="Must-include Keywords"
+              placeholder="B2B, AI, payments"
+              hint="Optional. Every keyword must appear."
+              values={criteria.mustInclude}
+              onChange={handleListChange}
+              suggestions={MUST_INCLUDE_SUGGESTIONS}
+              icon={<SearchIcon />}
+            />
+
+          </div>
+
+          <div className="general-search-bar">
+
+            <label
+              className="general-search-label"
+              htmlFor="company-general-search-input"
+            >
+              <SearchIcon />
+              Quick General Search
+            </label>
+
+            <div className="general-search-controls">
+              <input
+                id="company-general-search-input"
+                name="generalQuery"
+                type="text"
+                value={criteria.generalQuery}
+                onChange={handleChange}
+                placeholder='Search with general text, e.g. "FinTech startups in Mumbai with 50-200 employees"'
+              />
+
+              <button
+                className="general-search-submit"
+                type="submit"
+              >
+                Search Text
+              </button>
+            </div>
+
+          </div>
+
+          {message && (
+            <p
+              className="validation-message"
+              role="alert"
+            >
+              {message}
+            </p>
+          )}
+
+        </form>
+
+        <section
+          className="feature-row"
+          aria-label="Company search benefits"
+        >
+
+          {COMPANY_FEATURES.map((feature) => (
+            <div
+              className="feature-item"
+              key={feature.title}
+            >
+
+              <div
+                className="feature-icon"
+                aria-hidden="true"
+              >
+                {feature.icon}
+              </div>
+
+              <div>
+                <strong>
+                  {feature.title}
+                </strong>
+
+                <span>
+                  {feature.text}
+                </span>
+              </div>
+
+            </div>
+          ))}
+
+        </section>
+
+      </div>
+
+      {/* =================================================
+          COMPANY RESULTS
+          ================================================= */}
+
+      <section
+        className="candidate-page"
+        hidden={!isResultsPage}
+      >
+
+        <div className="candidate-page-topline">
+
+          <a
+            className="back-to-dashboard"
+            href="#companies"
+          >
+            <span aria-hidden="true">
+              ←
+            </span>
+
+            Back to dashboard
+          </a>
+
+          <span className="candidate-source-badge">
+
+            <span
+              className="status-dot"
+              aria-hidden="true"
+            />
+
+            Public web results
+
+          </span>
+
+        </div>
+
+        {plan.queries.length > 0 ? (
+
+          <>
+
+            <section className="candidate-page-heading">
+
+              <div>
+
+                <p className="eyebrow">
+                  YOUR SEARCH RESULTS
+                </p>
+
+                <h1>
+                  Companies{summaryTitle ? ' for ' : ''}
+
+                  {summaryTitle && <span>{summaryTitle}</span>}
+                </h1>
+
+                <p className="candidate-page-description">
+                  Review matching public company
+                  pages, then reach out to the
+                  ones that fit your needs.
+                </p>
+
+              </div>
+
+              <a
+                className="edit-search-button"
+                href="#companies"
+              >
+                Edit search
+              </a>
+
+            </section>
+
+            <section
+              className="criteria-summary"
+              aria-label="Search criteria"
+            >
+
+              {!criteria.generalQuery && criteria.companyType && (
+                <span>
+                  <strong>Type</strong>
+                  {normalizeSearchTerm(criteria.companyType)}
+                </span>
+              )}
+
+              {criteria.location && (
+                <span>
+                  <strong>Location</strong>
+                  {normalizeSearchTerm(criteria.location)}
+                </span>
+              )}
+
+              {criteria.employeeSize && (
+                <span>
+                  <strong>Employees</strong>
+                  {criteria.employeeSize}
+                </span>
+              )}
+
+              {criteria.mustInclude.length > 0 && (
+                <span>
+                  <strong>Must include</strong>
+                  {criteria.mustInclude.join(', ')}
+                </span>
+              )}
+
+              {criteria.generalQuery && (
+                <span>
+                  <strong>Text search</strong>
+                  {normalizeSearchTerm(criteria.generalQuery)}
+                </span>
+              )}
+
+            </section>
+
+            <section
+              className="candidate-results-card"
+              aria-labelledby="company-results-title"
+              aria-live="polite"
+            >
+
+              <div className="candidate-results-card-heading">
+
+                <div>
+
+                  <h2 id="company-results-title">
+                    Matching companies
+                  </h2>
+
+                  <p>
+                    Ranked by how well each company matches your requirements
+                  </p>
+
+                </div>
+
+                <div className="candidate-results-actions">
+
+                  <span className="results-count">
+                    {rankedCompanies.length > 0
+                      ? `${rankedCompanies.length} companies · ${strongCount} strong`
+                      : 'LinkedIn companies'}
+                  </span>
+
+                  <label className="match-filter">
+                    <span className="visually-hidden">Filter by match</span>
+                    <select
+                      value={matchFilter}
+                      onChange={(event) => setMatchFilter(event.target.value)}
+                    >
+                      <option value="all">All matches</option>
+                      <option value="good">Good match (50%+)</option>
+                      <option value="strong">Strong match (75%+)</option>
+                    </select>
+                  </label>
+
+                </div>
+
+              </div>
+
+              {searchEnabled && (
+                <GoogleSearchResults
+                  kind="company"
+                  queries={plan.queries}
+                  isVisible={isResultsPage}
+                  onResultsChange={setResults}
+                />
+              )}
+
+              {rankedCompanies.length > 0 && visibleCompanies.length === 0 && (
+                <p className="candidate-filter-empty">
+                  No companies reach this match level yet. Choose a lower filter
+                  or wait for more results to load.
+                </p>
+              )}
+
+              {visibleCompanies.length > 0 && (
+                <div
+                  className="candidate-profiles-list"
+                  aria-label="Companies"
+                >
+                  {visibleCompanies.map((company) => (
+                    <article
+                      className="candidate-profile-card"
+                      key={getProfileKey(company.url)}
+                    >
+
+                      <CandidateProfilePicture
+                        name={company.name}
+                        photoUrl={company.photoUrl}
+                      />
+
+                      <div className="candidate-profile-content">
+
+                        <div className="candidate-profile-heading">
+
+                          <div>
+
+                            <h3>
+                              {company.name || 'Company page'}
+
+                              <span
+                                className={`match-score${
+                                  company.score >= STRONG_MATCH_SCORE
+                                    ? ' is-strong'
+                                    : company.score >= MATCH_FILTER_MIN_SCORE.good
+                                      ? ' is-good'
+                                      : ''
+                                }`}
+                              >
+                                {company.score}% match
+                              </span>
+                            </h3>
+
+                            {company.industry && (
+                              <p className="candidate-profile-headline">
+                                {company.industry}
+                              </p>
+                            )}
+
+                            <ul className="candidate-facts">
+
+                              {company.location && (
+                                <li className={company.locationMatch ? 'is-match' : ''}>
+                                  📍 {company.location}
+                                </li>
+                              )}
+
+                              {company.employeeText && (
+                                <li
+                                  className={
+                                    company.sizeMatch === 'yes'
+                                      ? 'is-match'
+                                      : company.sizeMatch === 'no'
+                                        ? 'is-miss'
+                                        : ''
+                                  }
+                                >
+                                  👥 {company.employeeText} employees
+                                </li>
+                              )}
+
+                              {company.followers && (
+                                <li>⭐ {company.followers} followers</li>
+                              )}
+
+                              {company.matchedKeywords.map((keyword) => (
+                                <li
+                                  className="is-match"
+                                  key={`keyword-${keyword}`}
+                                >
+                                  ✓ {keyword}
+                                </li>
+                              ))}
+
+                            </ul>
+
+                          </div>
+
+                          {company.url && (
+                            <a
+                              className="candidate-profile-link"
+                              href={company.url}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              View company
+                              <span aria-hidden="true"> ↗</span>
+                            </a>
+                          )}
+
+                        </div>
+
+                        {company.description && (
+                          <p className="candidate-profile-snippet">
+                            {company.description}
+                          </p>
+                        )}
+
+                      </div>
+
+                    </article>
+                  ))}
+                </div>
+              )}
+
+            </section>
+
+            <details className="candidate-query-details">
+
+              <summary>
+                View search queries
+              </summary>
+
+              <code className="query-text">
+                {plan.queries.join('\n')}
+              </code>
+
+              <button
+                className="copy-button"
+                type="button"
+                onClick={handleCopyQueries}
+              >
+                Copy query
+              </button>
+
+              <p
+                className="copy-message"
+                role="status"
+              >
+                {copyMessage}
+              </p>
+
+            </details>
+
+            <p className="candidate-results-disclaimer">
+              TalentScout searches public web
+              results. Company details such as
+              size and location come from
+              third-party sources and have not
+              been independently verified.
+            </p>
+
+          </>
+
+        ) : (
+
+          <section className="candidate-empty-page">
+
+            <h1>
+              No company search yet
+            </h1>
+
+            <p>
+              Set your search criteria on the
+              dashboard to find matching
+              companies.
+            </p>
+
+            <a
+              className="edit-search-button"
+              href="#companies"
+            >
+              Start a search
+            </a>
+
+          </section>
+
+        )}
+
+      </section>
+
+    </>
+  )
+}
+
 function App() {
 
   const [
@@ -1065,6 +2811,25 @@ function App() {
 
   const isCandidatesPage = page === 'candidates'
   const isSavedPage = page === 'saved'
+  const isCompanyMode =
+    page === 'companies' || page === 'company-results'
+
+  // Home and Results follow the active search type (Candidates / Companies).
+  const homeHref = isCompanyMode ? '#companies' : '#top'
+  const isHomeActive = isCompanyMode
+    ? page === 'companies'
+    : page === 'home'
+  const resultsHref = isCompanyMode
+    ? '#company-results'
+    : '#candidates'
+  const isResultsActive = isCompanyMode
+    ? page === 'company-results'
+    : isCandidatesPage
+
+  const [
+    companyResetKey,
+    setCompanyResetKey,
+  ] = useState(0)
 
   const [criteria, setCriteria] = useState(
     EMPTY_CRITERIA,
@@ -1124,6 +2889,16 @@ function App() {
     profileResults,
     setProfileResults,
   ] = useState([])
+
+  const [
+    portalSearch,
+    setPortalSearch,
+  ] = useState({ plan: null, profiles: [], status: '' })
+
+  const [
+    linkedinCollecting,
+    setLinkedinCollecting,
+  ] = useState(false)
 
   const [
     searchHistory,
@@ -1224,6 +2999,24 @@ function App() {
     setDownloadMessage('')
   }
 
+  function handleListChange(name, values) {
+
+    setCriteria(
+      (currentCriteria) => ({
+        ...currentCriteria,
+        [name]: values,
+      }),
+    )
+
+    setValidationMessage('')
+    setSearchQuery('')
+    setGoogleQuery('')
+    setSearchPlan({ queries: [], requirements: null })
+    setCopyMessage('')
+    setProfileResults([])
+    setDownloadMessage('')
+  }
+
   /* =====================================================
      SEARCH
      ===================================================== */
@@ -1238,12 +3031,30 @@ function App() {
     if (generalQuery) {
       setValidationMessage('')
 
-      const plan = buildSearchPlan({ generalQuery })
+      const mustInclude = normalizeTermList(searchCriteria.mustInclude)
+      const excludeKeywords = normalizeTermList(searchCriteria.excludeKeywords)
+
+      const company = normalizeSearchTerm(searchCriteria.company || '')
+      const companyScope = searchCriteria.companyScope === 'previous' ? 'previous' : 'current'
+
+      const sources = normalizeCandidateSources(searchCriteria.sources)
+
+      const plan = buildSearchPlan({
+        generalQuery,
+        mustInclude,
+        excludeKeywords,
+        company,
+        companyScope,
+        sources,
+      })
       const generatedQuery = plan.queries[0]
 
       setSearchPlan(plan)
       setMatchFilter('all')
-      setSearchQuery(plan.queries.join('\n'))
+      setSearchQuery([
+        ...plan.queries,
+        ...(plan.portalQueries ?? []).map((item) => item.query),
+      ].join('\n'))
       setGoogleQuery(generatedQuery)
       setProfileResults([])
       setDownloadMessage('')
@@ -1256,6 +3067,11 @@ function App() {
         location: 'Any',
         experience: '0',
         generalQuery,
+        mustInclude,
+        excludeKeywords,
+        company,
+        companyScope,
+        sources,
         searchedAt: new Date().toISOString(),
       }
 
@@ -1359,18 +3175,34 @@ function App() {
 
     setValidationMessage('')
 
+    const mustInclude = normalizeTermList(searchCriteria.mustInclude)
+    const excludeKeywords = normalizeTermList(searchCriteria.excludeKeywords)
+
+    const company = normalizeSearchTerm(searchCriteria.company || '')
+    const companyScope = searchCriteria.companyScope === 'previous' ? 'previous' : 'current'
+
+    const sources = normalizeCandidateSources(searchCriteria.sources)
+
     const plan = buildSearchPlan({
       jobTitle,
       skills,
       location,
       minExperience: experience,
+      mustInclude,
+      excludeKeywords,
+      company,
+      companyScope,
+      sources,
     })
 
     setSearchPlan(plan)
     setMatchFilter('all')
 
     setSearchQuery(
-      plan.queries.join('\n'),
+      [
+        ...plan.queries,
+        ...(plan.portalQueries ?? []).map((item) => item.query),
+      ].join('\n'),
     )
 
     setGoogleQuery(
@@ -1389,6 +3221,11 @@ function App() {
       experience: String(
         experience,
       ),
+      mustInclude,
+      excludeKeywords,
+      company,
+      companyScope,
+      sources,
       searchedAt:
         new Date().toISOString(),
     }
@@ -1456,7 +3293,14 @@ function App() {
         setIsSearching(false)
       }, 900)
 
-    if (runSearch(criteria)) {
+    const structuredCriteria = {
+      ...criteria,
+      generalQuery: '',
+    }
+
+    if (runSearch(structuredCriteria)) {
+
+      setCriteria(structuredCriteria)
 
       pushCandidatesPage()
 
@@ -1492,6 +3336,23 @@ function App() {
 
       generalQuery:
         historyEntry.generalQuery || '',
+
+      mustInclude:
+        historyEntry.mustInclude ?? [],
+
+      excludeKeywords:
+        historyEntry.excludeKeywords ?? [],
+
+      company:
+        historyEntry.company ?? '',
+
+      companyScope:
+        historyEntry.companyScope === 'previous'
+          ? 'previous'
+          : 'current',
+
+      sources:
+        normalizeCandidateSources(historyEntry.sources),
     }
 
     setCriteria(
@@ -1576,6 +3437,35 @@ function App() {
   }
 
   function handleNewSearch() {
+
+    if (isCompanyMode) {
+      setCompanyResetKey((key) => key + 1)
+
+      if (window.location.hash !== '#companies') {
+        window.history.pushState(
+          null,
+          '',
+          '#companies',
+        )
+      }
+
+      setPage('companies')
+
+      window.scrollTo({
+        top: 0,
+        behavior: 'auto',
+      })
+
+      window.requestAnimationFrame(() => {
+        document
+          .querySelector(
+            'input[name="companyType"]',
+          )
+          ?.focus()
+      })
+
+      return
+    }
 
     setCriteria(EMPTY_CRITERIA)
     setValidationMessage('')
@@ -1690,14 +3580,97 @@ function App() {
     }
   }
 
-  const rankedProfiles = useMemo(
-    () => rankProfiles(profileResults, searchPlan.requirements),
-    [profileResults, searchPlan.requirements],
-  )
+  useEffect(() => {
+    const portalQueries = searchPlan.portalQueries ?? []
+    if (!googleSearchEnabled || portalQueries.length === 0) {
+      return undefined
+    }
+
+    const controller = new AbortController()
+    const includeLinkedin = (searchPlan.requirements?.sources ?? []).includes('linkedin')
+    const collected = []
+    let remaining = portalQueries.length
+    let failed = 0
+
+    const publish = () => {
+      const count = collected.length
+      const found = `${count} candidate${count === 1 ? '' : 's'} from other job portals`
+      setPortalSearch({
+        plan: searchPlan,
+        profiles: [...collected],
+        pending: remaining,
+        status: remaining > 0
+          ? `${found} so far. ${remaining} portal${remaining === 1 ? '' : 's'} still searching...`
+          : count > 0
+            ? `${found}.`
+            : failed === portalQueries.length
+              ? 'Other job portals could not be searched right now.'
+              : 'No matching candidates were found on the other job portals.',
+      })
+    }
+
+    // One request per portal, so fast portals show up without waiting for slow ones.
+    for (const portalQuery of portalQueries) {
+      fetch('/api/candidates/portals', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          queries: [portalQuery],
+          includeLinkedin: includeLinkedin && portalQuery.source === 'github',
+        }),
+        signal: controller.signal,
+      })
+        .then(async (response) => {
+          if (!response.ok) throw new Error('portal search failed')
+          return response.json()
+        })
+        .then((data) => {
+          for (const portal of data.portals ?? []) {
+            collected.push(...(portal.profiles ?? []))
+          }
+        })
+        .catch((error) => {
+          if (error?.name !== 'AbortError') failed += 1
+        })
+        .finally(() => {
+          if (controller.signal.aborted) return
+          remaining -= 1
+          publish()
+        })
+    }
+
+    return () => controller.abort()
+  }, [googleSearchEnabled, searchPlan])
+
+  const portalSearchIsCurrent = googleSearchEnabled && portalSearch.plan === searchPlan
+  const portalStatus = portalSearchIsCurrent
+    ? portalSearch.status
+    : googleSearchEnabled && (searchPlan.portalQueries ?? []).length > 0
+      ? 'Searching other job portals...'
+      : ''
+
+  const rankedProfiles = useMemo(() => {
+    const portalProfiles = googleSearchEnabled && portalSearch.plan === searchPlan
+      ? portalSearch.profiles
+      : []
+    const merged = new Map()
+    for (const profile of [...profileResults, ...portalProfiles]) {
+      const key = getProfileKey(profile.url)
+      if (!merged.has(key)) merged.set(key, profile)
+    }
+    return interleavePortalProfiles(rankProfiles(Array.from(merged.values()), searchPlan.requirements))
+  }, [googleSearchEnabled, portalSearch, profileResults, searchPlan])
 
   const strongMatchCount = rankedProfiles.filter(
     (profile) => profile.score >= STRONG_MATCH_SCORE,
   ).length
+
+  const relatedProfileCount = rankedProfiles.filter((profile) => profile.related).length
+  const portalSearchPending = googleSearchEnabled
+    && (searchPlan.portalQueries ?? []).length > 0
+    && (!portalSearchIsCurrent || portalSearch.pending > 0)
+  const isSearchCollecting = portalSearchPending
+    || (googleSearchEnabled && (searchPlan.queries ?? []).length > 0 && linkedinCollecting)
 
   const visibleProfiles = rankedProfiles.filter(
     (profile) => profile.score >= (MATCH_FILTER_MIN_SCORE[matchFilter] ?? 0),
@@ -1732,6 +3705,15 @@ function App() {
             ? `Skills: ${parseSkills(criteria.skills).join(', ')}`
             : '',
           `Min. experience: ${criteria.experience}+ yrs`,
+          criteria.mustInclude.length > 0
+            ? `Must include: ${criteria.mustInclude.join(', ')}`
+            : '',
+          criteria.excludeKeywords.length > 0
+            ? `Excluding: ${criteria.excludeKeywords.join(', ')}`
+            : '',
+          normalizeSearchTerm(criteria.company)
+            ? `${criteria.companyScope === 'previous' ? 'Previous' : 'Current'} company: ${normalizeSearchTerm(criteria.company)}`
+            : '',
         ].filter(Boolean).join('  |  ')
 
     const scoreColor = (score) => {
@@ -1767,6 +3749,7 @@ function App() {
           <td style="text-align:center;">${meetsExperienceLabel[profile.experienceMatch]}</td>
           <td>${escapeHtml(profile.matchedSkills.join(', '))}</td>
           <td>${escapeHtml(profile.education)}</td>
+          <td>${escapeHtml(`${profile.sourceLabel || 'LinkedIn'}${profile.related ? ' (related)' : ''}`)}</td>
           <td><a href="${escapeHtml(profile.url)}" style="color:#0e7490;text-decoration:underline;">${escapeHtml(profile.url)}</a></td>
           <td style="color:#374151;">${escapeHtml(profile.snippet)}</td>
         </tr>`
@@ -1799,11 +3782,12 @@ function App() {
               <col style="width:95px;" />
               <col style="width:160px;" />
               <col style="width:200px;" />
+              <col style="width:120px;" />
               <col style="width:300px;" />
               <col style="width:380px;" />
             </colgroup>
-            <tr><td class="report-title" colspan="12">TalentScout candidate report</td></tr>
-            <tr><td class="report-meta" colspan="12">${escapeHtml(requirementSummary)}  |  ${renderedProfiles.length} candidates, ranked by match  |  Exported ${escapeHtml(new Date().toLocaleString())}</td></tr>
+            <tr><td class="report-title" colspan="13">TalentScout candidate report</td></tr>
+            <tr><td class="report-meta" colspan="13">${escapeHtml(requirementSummary)}  |  ${renderedProfiles.length} candidates, ranked by match  |  Exported ${escapeHtml(new Date().toLocaleString())}</td></tr>
             <thead>
               <tr>
                 <th>#</th>
@@ -1816,7 +3800,8 @@ function App() {
                 <th>Meets Exp.</th>
                 <th>Matched Skills</th>
                 <th>Education</th>
-                <th>LinkedIn Profile URL</th>
+                <th>Source</th>
+                <th>Profile URL</th>
                 <th>Profile Summary</th>
               </tr>
             </thead>
@@ -1882,6 +3867,8 @@ function App() {
           </span>
         </a>
 
+        <NavIconDefs />
+
         <nav
           className="main-nav"
           aria-label="Main navigation"
@@ -1889,19 +3876,14 @@ function App() {
 
           <a
             className={`nav-link${
-              page === 'home'
+              isHomeActive
                 ? ' is-active'
                 : ''
             }`}
-            href="#top"
+            href={homeHref}
           >
 
-            <svg
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path d="m3.5 10 8.5-7 8.5 7M6 9v11h12V9M10 20v-6h4v6" />
-            </svg>
+            <NavIcon3D name="home" />
 
             Home
 
@@ -1909,27 +3891,16 @@ function App() {
 
           <a
             className={`nav-link${
-              isCandidatesPage
+              isResultsActive
                 ? ' is-active'
                 : ''
             }`}
-            href="#candidates"
+            href={resultsHref}
           >
 
-            <svg
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <circle
-                cx="9"
-                cy="8"
-                r="3"
-              />
+            <NavIcon3D name="results" />
 
-              <path d="M3.5 20c.4-3.5 2.3-5.2 5.5-5.2s5.1 1.7 5.5 5.2M16 5.5a3 3 0 0 1 0 5.8M17 15c2.2.5 3.4 2.1 3.7 4.5" />
-            </svg>
-
-            Candidates
+            Results
 
           </a>
 
@@ -1942,12 +3913,7 @@ function App() {
             href="#saved-searches"
           >
 
-            <svg
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path d="M6 3.5h12v17l-6-4-6 4z" />
-            </svg>
+            <NavIcon3D name="saved" />
 
             Saved Searches
 
@@ -1957,45 +3923,50 @@ function App() {
 
         <div className="topbar-tools">
 
-          <span className="theme-icon">
-            ☼
-          </span>
+          <div
+            className="mode-switch"
+            role="group"
+            aria-label="Search type"
+          >
+
+            <a
+              className={`mode-switch-option${
+                isCompanyMode ? '' : ' is-active'
+              }`}
+              href="#top"
+              aria-current={isCompanyMode ? undefined : 'page'}
+            >
+              Candidates
+            </a>
+
+            <a
+              className={`mode-switch-option${
+                isCompanyMode ? ' is-active' : ''
+              }`}
+              href="#companies"
+              aria-current={isCompanyMode ? 'page' : undefined}
+            >
+              Companies
+            </a>
+
+          </div>
 
           <button
             className="new-search-button"
             type="button"
             onClick={handleNewSearch}
           >
-            <span aria-hidden="true">+</span>
-            {' '}New Search
-          </button>
-
-          <span
-            className="account-icon"
-            aria-label="Account"
-          >
-
-            <svg
-              viewBox="0 0 24 24"
+            <span
+              className="new-search-plus"
               aria-hidden="true"
             >
-              <circle
-                cx="12"
-                cy="8"
-                r="3.2"
-              />
+              +
+            </span>
 
-              <path d="M5.5 20c.5-4.1 2.7-6.2 6.5-6.2s6 2.1 6.5 6.2" />
-            </svg>
-
-          </span>
-
-          <span
-            className="account-chevron"
-            aria-hidden="true"
-          >
-            ⌄
-          </span>
+            <span className="new-search-label">
+              New Search
+            </span>
+          </button>
 
         </div>
 
@@ -2007,23 +3978,26 @@ function App() {
       >
 
         <a
-          className={page === 'home' ? 'is-active' : ''}
-          href="#top"
+          className={isHomeActive ? 'is-active' : ''}
+          href={homeHref}
         >
+          <NavIcon3D name="home" />
           Home
         </a>
 
         <a
-          className={isCandidatesPage ? 'is-active' : ''}
-          href="#candidates"
+          className={isResultsActive ? 'is-active' : ''}
+          href={resultsHref}
         >
-          Candidates
+          <NavIcon3D name="results" />
+          Results
         </a>
 
         <a
           className={isSavedPage ? 'is-active' : ''}
           href="#saved-searches"
         >
+          <NavIcon3D name="saved" />
           Saved Searches
         </a>
 
@@ -2048,9 +4022,7 @@ function App() {
 
           <div className="intro-copy-block">
 
-            <p className="eyebrow">
-              TALENT DISCOVERY PLATFORM
-            </p>
+            <Greeting label="TALENT DISCOVERY PLATFORM" />
 
             <h1 id="page-title">
 
@@ -2306,6 +4278,133 @@ function App() {
 
           </div>
 
+          <div className="refine-grid company-filter">
+
+            <label className="field field-company">
+
+              <span className="field-label">
+
+                <svg
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path d="M4 21V5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v16M14 10h5a1 1 0 0 1 1 1v10M2 21h20M8 8h2M8 12h2M8 16h2" />
+                </svg>
+
+                Company
+
+              </span>
+
+              <input
+                name="company"
+                type="text"
+                placeholder="e.g. Infosys, Flipkart"
+                value={criteria.company}
+                onChange={handleInputChange}
+              />
+
+              <span className="tag-field-hint">
+                Optional. Leave empty to search all candidates.
+              </span>
+
+            </label>
+
+            <div className="field field-company-scope">
+
+              <span className="field-label">
+
+                <svg
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="8" r="3.5" />
+                  <path d="M5 20a7 7 0 0 1 14 0" />
+                </svg>
+
+                Worked there
+
+              </span>
+
+              <div
+                className={`scope-toggle${
+                  criteria.company.trim() ? '' : ' is-idle'
+                }`}
+                role="radiogroup"
+                aria-label="Company filter type"
+              >
+                {[
+                  ['current', 'Current company'],
+                  ['previous', 'Previous company'],
+                ].map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={criteria.companyScope === value}
+                    className={
+                      criteria.companyScope === value
+                        ? 'is-active'
+                        : ''
+                    }
+                    onClick={() => handleListChange('companyScope', value)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <p className="tag-field-hint">
+                {criteria.company.trim()
+                  ? criteria.companyScope === 'previous'
+                    ? 'Only people who used to work at this company.'
+                    : 'Only people who work at this company now.'
+                  : 'Pick one after you enter a company.'}
+              </p>
+
+            </div>
+
+          </div>
+
+          <div className="refine-grid">
+
+            <TagInput
+              name="mustInclude"
+              label="Must-include Keywords"
+              placeholder="SaaS, B2B"
+              hint="Optional. Every keyword must appear."
+              values={criteria.mustInclude}
+              onChange={handleListChange}
+              suggestions={MUST_INCLUDE_SUGGESTIONS}
+              icon={(
+                <svg viewBox="0 0 24 24">
+                  <circle
+                    cx="10.8"
+                    cy="10.8"
+                    r="6.4"
+                  />
+
+                  <path d="m15.5 15.5 5 5" />
+                </svg>
+              )}
+            />
+
+            <TagInput
+              name="excludeKeywords"
+              label="Exclude Keywords"
+              placeholder="recruiter, intern"
+              hint="Profiles with these words are left out."
+              values={criteria.excludeKeywords}
+              onChange={handleListChange}
+              suggestions={EXCLUDE_SUGGESTIONS}
+              icon={(
+                <svg viewBox="0 0 24 24">
+                  <path d="M6 12h12" />
+                </svg>
+              )}
+            />
+
+          </div>
+
           <div className="general-search-bar">
 
             <label
@@ -2335,11 +4434,27 @@ function App() {
                 onChange={
                   handleInputChange
                 }
+                onKeyDown={(event) => {
+                  if (event.key !== 'Enter') return
+                  event.preventDefault()
+                  if (runSearch(criteria)) {
+                    pushCandidatesPage()
+                    setPage('candidates')
+                    window.scrollTo({ top: 0, behavior: 'auto' })
+                  }
+                }}
                 placeholder='Search with general text, e.g. "Senior React developer in Bangalore with 5 years experience"'
               />
               <button
                 className="general-search-submit"
-                type="submit"
+                type="button"
+                onClick={() => {
+                  if (runSearch(criteria)) {
+                    pushCandidatesPage()
+                    setPage('candidates')
+                    window.scrollTo({ top: 0, behavior: 'auto' })
+                  }
+                }}
               >
                 Search Text
               </button>
@@ -2603,6 +4718,31 @@ function App() {
               </>
               )}
 
+              {criteria.mustInclude.length > 0 && (
+                <span>
+                  <strong>Must include</strong>
+                  {criteria.mustInclude.join(', ')}
+                </span>
+              )}
+
+              {criteria.excludeKeywords.length > 0 && (
+                <span>
+                  <strong>Excluding</strong>
+                  {criteria.excludeKeywords.join(', ')}
+                </span>
+              )}
+
+              {normalizeSearchTerm(criteria.company) && (
+                <span>
+                  <strong>
+                    {criteria.companyScope === 'previous'
+                      ? 'Previous company'
+                      : 'Current company'}
+                  </strong>
+                  {normalizeSearchTerm(criteria.company)}
+                </span>
+              )}
+
             </section>
 
             <section
@@ -2623,13 +4763,36 @@ function App() {
                     Ranked by how well each profile matches your requirements
                   </p>
 
+                  {relatedProfileCount > 0 && (
+                    <p className="requested-count-note">
+                      {rankedProfiles.length - relatedProfileCount > 0
+                        ? `${rankedProfiles.length - relatedProfileCount} exact ${rankedProfiles.length - relatedProfileCount === 1 ? 'match' : 'matches'} first, then `
+                        : 'Showing '}
+                      {relatedProfileCount} related
+                      {' '}
+                      {relatedProfileCount === 1 ? 'profile' : 'profiles'}
+                      {' '}
+                      with the same role at other companies, similar titles, or nearby locations.
+                    </p>
+                  )}
+                  {rankedProfiles.length > 0 && rankedProfiles.length < MIN_PROFILE_TARGET && !isSearchCollecting && (
+                    <p className="requested-count-note">
+                      Public search found {rankedProfiles.length}
+                      {' '}
+                      {rankedProfiles.length === 1 ? 'profile' : 'profiles'}
+                      {' '}
+                      for this search, including related searches. That is every
+                      public profile available for it right now.
+                    </p>
+                  )}
+
                 </div>
 
                 <div className="candidate-results-actions">
                   <span className="results-count">
                     {rankedProfiles.length > 0
                       ? `${rankedProfiles.length} profiles · ${strongMatchCount} strong`
-                      : 'LinkedIn profiles'}
+                      : 'Candidate profiles'}
                   </span>
 
                   <label className="match-filter">
@@ -2656,6 +4819,12 @@ function App() {
 
               </div>
 
+              {portalStatus && (
+                <p className="download-profiles-message" role="status">
+                  {portalStatus}
+                </p>
+              )}
+
               {downloadMessage && (
                 <p className="download-profiles-message" role="status">
                   {downloadMessage}
@@ -2665,6 +4834,10 @@ function App() {
               {googleSearchEnabled && (
                 <GoogleSearchResults
                   queries={searchPlan.queries}
+                  relatedQueries={searchPlan.relatedQueries}
+                  minimumCount={MIN_PROFILE_TARGET}
+                  extraCount={portalSearchIsCurrent ? portalSearch.profiles.length : 0}
+                  onCollectingChange={setLinkedinCollecting}
                   isVisible={
                     isCandidatesPage
                   }
@@ -2718,6 +4891,12 @@ function App() {
                               </p>
                             )}
                             <ul className="candidate-facts">
+                              <li className="source-badge">
+                                {profile.sourceLabel || 'LinkedIn'}
+                              </li>
+                              {profile.related && (
+                                <li className="related-badge">Related</li>
+                              )}
                               {profile.company && (
                                 <li>🏢 {profile.company}</li>
                               )}
@@ -2743,6 +4922,11 @@ function App() {
                               {profile.matchedSkills.map((skill) => (
                                 <li className="is-match" key={skill}>
                                   ✓ {skill}
+                                </li>
+                              ))}
+                              {profile.matchedKeywords.map((keyword) => (
+                                <li className="is-match" key={`keyword-${keyword}`}>
+                                  ✓ {keyword}
                                 </li>
                               ))}
                               {profile.education && (
@@ -3192,6 +5376,11 @@ function App() {
         )}
 
       </section>
+
+      <CompanySearch
+        key={companyResetKey}
+        page={page}
+      />
 
     </main>
   )

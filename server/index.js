@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { validateSearchParameters } from './search.js'
+import { searchPortals, validatePortalQueries } from './portals.js'
 
 const serverDirectory = dirname(fileURLToPath(import.meta.url))
 dotenv.config({ path: resolve(serverDirectory, '.env') })
@@ -17,6 +18,31 @@ app.use(express.json({ limit: '10kb' }))
 
 app.get('/api/health', (_request, response) => {
   response.json({ status: 'ok' })
+})
+
+app.post('/api/candidates/portals', async (request, response) => {
+  const queries = validatePortalQueries(request.body)
+  if (queries.length === 0) {
+    response.status(400).json({
+      error: {
+        code: 'INVALID_SEARCH_PARAMETERS',
+        message: 'One or more portal queries are invalid.',
+      },
+    })
+    return
+  }
+
+  try {
+    const portals = await searchPortals(queries, { includeLinkedin: request.body?.includeLinkedin === true })
+    response.json({ portals })
+  } catch {
+    response.status(502).json({
+      error: {
+        code: 'PORTAL_SEARCH_FAILED',
+        message: 'Job portal search is unavailable right now.',
+      },
+    })
+  }
 })
 
 app.get('/api/candidates/search', (request, response) => {

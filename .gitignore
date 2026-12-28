@@ -28,3 +28,15 @@ server/.env.*
 *.njsproj
 *.sln
 *.sw?
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+.venv/
+venv/
+__pycache__/
+*.pyc
+linkedin_16vc_comments.xlsx
+linkedin_16vc_comments_part2.xlsx
+server/naukri-profiles.json
