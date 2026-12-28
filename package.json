@@ -7,7 +7,7 @@
     "dev": "vite",
     "server": "node server/index.js",
     "build": "vite build",
-    "test": "node --test server/search.test.js server/portals.test.js src/candidateSearch.test.js",
+    "test": "node --test server/search.test.js server/portals.test.js src/candidateSearch.test.js src/companies.test.js",
     "lint": "eslint .",
     "preview": "vite preview"
   },

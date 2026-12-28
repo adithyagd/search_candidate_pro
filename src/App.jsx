@@ -1,10 +1,19 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import './App.css'
 
-import employee1 from './assets/employee1_top.png'
-import employee2 from './assets/employee2_main.png'
-import employee3 from './assets/employee3_left.png'
 import talentScoutLogo from './assets/talentscout-logo.png'
+import avatarArjun from './assets/avatars/arjun.png'
+import avatarPriya from './assets/avatars/priya.png'
+import avatarMeera from './assets/avatars/meera.png'
+import avatarRahul from './assets/avatars/rahul.png'
+import avatarAnanya from './assets/avatars/ananya.png'
+import avatarKarthik from './assets/avatars/karthik.png'
+import avatarSneha from './assets/avatars/sneha.png'
+import avatarVikram from './assets/avatars/vikram.png'
+import avatarDivya from './assets/avatars/divya.png'
+import avatarRohan from './assets/avatars/rohan.png'
+import avatarNeha from './assets/avatars/neha.png'
+import avatarAditya from './assets/avatars/aditya.png'
 import companyGrowthLogo from './assets/company-growth.png'
 import companyLayersLogo from './assets/company-layers.png'
 import companyHealthLogo from './assets/company-health.png'
@@ -21,6 +30,7 @@ import {
   rankCompanies,
   rankProfiles,
 } from './candidateSearch.js'
+import { suggestCompanies } from './companies.js'
 
 const GOOGLE_SEARCH_ENGINE_ID = '64a5934e4ed5142db'
 const GOOGLE_SEARCH_SCRIPT_ID = 'talentxray-google-search-script'
@@ -322,7 +332,8 @@ const MATCH_FILTER_MIN_SCORE = {
 
 const MAX_PROFILE_COUNT = 1500
 const MAX_PAGES_PER_QUERY = 10
-const GOOGLE_RESULTS_PER_PAGE = 20
+// Google sends 10 results a page for 'filtered_cse'; numeric sizes fall back to 4 a page.
+const GOOGLE_RESULTS_PER_PAGE = 'filtered_cse'
 const GOOGLE_PAGE_DELAY = 400
 const GOOGLE_PAGE_STALL_TIMEOUT = 6000
 const GOOGLE_RESULTS_SETTLE = 300
@@ -331,11 +342,23 @@ const GOOGLE_CAPTCHA_WAIT_LIMIT = 5 * 60 * 1000
 const CURSOR_WAIT_ATTEMPTS = 10
 const CURSOR_WAIT_INTERVAL = 150
 
-// Checked by presence: the widget is hidden once profiles show, so the check can have no size.
+/** Shown by Google inside the widget, ignoring the widget's own hiding once profiles are listed. */
+function isShownInside(node, container) {
+  for (let element = node; element && element !== container; element = element.parentElement) {
+    const style = window.getComputedStyle(element)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+  }
+  return true
+}
+
+// Google keeps a solved robot check in the page with display: none, so presence alone is not enough.
 function isGoogleCaptchaShowing(containerId) {
-  return Boolean(
-    document.getElementById(containerId)?.querySelector('.gs-captcha-wrapper, .gs-captcha-outer-wrapper'),
-  )
+  const container = document.getElementById(containerId)
+  if (!container) return false
+  const otherContent = container.querySelectorAll('.gs-no-results-result, .gsc-webResult.gsc-result a.gs-title')
+  if (Array.from(otherContent).some((node) => isShownInside(node, container))) return false
+  return Array.from(container.querySelectorAll('.gs-captcha-wrapper, .gs-captcha-outer-wrapper'))
+    .some((node) => isShownInside(node, container))
 }
 
 const NO_RELATED_QUERIES = []
@@ -1163,209 +1186,110 @@ function TagInput({
   )
 }
 
+/** Company text field that lists matching company names from the first letter typed. */
+function CompanyInput({
+  name,
+  value,
+  placeholder,
+  recentCompanies = [],
+  onChange,
+  onSelect,
+}) {
+  const [isOpen, setIsOpen] = useState(false)
+  const [highlight, setHighlight] = useState(-1)
+  const listId = useId()
+
+  const options = useMemo(
+    () => suggestCompanies(value, recentCompanies),
+    [value, recentCompanies],
+  )
+  const showOptions = isOpen && options.length > 0
+
+  function chooseOption(option) {
+    onSelect(option)
+    setIsOpen(false)
+    setHighlight(-1)
+  }
+
+  function handleKeyDown(event) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (options.length > 0) {
+        event.preventDefault()
+        setIsOpen(true)
+        const step = event.key === 'ArrowDown' ? 1 : -1
+        setHighlight((current) => (current + step + options.length) % options.length)
+      }
+      return
+    }
+    if (event.key === 'Escape') {
+      setIsOpen(false)
+      return
+    }
+    if (event.key === 'Enter' && showOptions && options[highlight]) {
+      event.preventDefault()
+      chooseOption(options[highlight])
+    }
+  }
+
+  return (
+    <span className="company-input">
+      <input
+        name={name}
+        type="text"
+        placeholder={placeholder}
+        value={value}
+        autoComplete="off"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={showOptions}
+        aria-controls={listId}
+        onChange={(event) => {
+          onChange(event)
+          setIsOpen(true)
+          setHighlight(-1)
+        }}
+        onFocus={() => setIsOpen(true)}
+        onClick={() => setIsOpen(true)}
+        onKeyDown={handleKeyDown}
+        onBlur={() => {
+          setIsOpen(false)
+          setHighlight(-1)
+        }}
+      />
+
+      {showOptions && (
+        <ul
+          className="tag-suggestions"
+          id={listId}
+          role="listbox"
+          aria-label="Company suggestions"
+        >
+          {options.map((option, index) => (
+            <li
+              key={option}
+              role="option"
+              aria-selected={index === highlight}
+              className={index === highlight ? 'is-highlighted' : ''}
+              onMouseDown={(event) => {
+                event.preventDefault()
+                chooseOption(option)
+              }}
+              onMouseEnter={() => setHighlight(index)}
+            >
+              {option}
+            </li>
+          ))}
+        </ul>
+      )}
+    </span>
+  )
+}
+
 function pushCandidatesPage() {
   window.history.pushState(
     null,
     '',
     '#candidates',
-  )
-}
-
-/* =========================================================
-   EMPLOYEE NETWORK
-   ========================================================= */
-
-const NETWORK_CARDS = {
-  candidates: {
-    main: { name: 'Arjun Mehta', role: 'Senior Sales Manager', label: '98% profile match' },
-    top: { name: 'Priya Nair', role: 'Product Lead' },
-    left: { name: 'Meera Iyer', role: 'HR Director' },
-  },
-  companies: {
-    main: { name: 'Northwind Labs', role: 'SaaS · 201-500 employees', label: '96% company match', logo: companyLayersLogo },
-    top: { name: 'Brightpath', role: 'FinTech', logo: companyGrowthLogo },
-    left: { name: 'Orbit Health', role: 'HealthTech', logo: companyHealthLogo },
-  },
-}
-
-function NetworkAvatar({ photo, logo, className }) {
-  if (logo) {
-    return (
-      <img
-        src={logo}
-        alt=""
-        className="company-logo"
-      />
-    )
-  }
-
-  return (
-    <img
-      src={photo}
-      alt=""
-      className={className}
-    />
-  )
-}
-
-function CandidateNetwork({ variant = 'candidates' }) {
-  const cards = NETWORK_CARDS[variant] ?? NETWORK_CARDS.candidates
-
-  return (
-    <div
-      className="talent-visual"
-      aria-hidden="true"
-    >
-
-      {/* Large animated orbit */}
-      <div className="talent-orbit"></div>
-      <div className="talent-orbit-inner"></div>
-
-      <span className="talent-pulse talent-pulse-1"></span>
-      <span className="talent-pulse talent-pulse-2"></span>
-
-      {/* Decorative orbit dots */}
-      <span className="orbit-dot orbit-dot-1"></span>
-      <span className="orbit-dot orbit-dot-2"></span>
-      <span className="orbit-dot orbit-dot-3"></span>
-
-      {/* =================================================
-          MAIN EMPLOYEE
-          ================================================= */}
-
-      <div className="talent-card talent-card-main">
-
-        <div className="employee-photo-wrap main-photo-wrap">
-          <NetworkAvatar
-            photo={employee2}
-            logo={cards.main.logo}
-            className="employee-photo employee-photo-main"
-          />
-        </div>
-
-        <div className="talent-details">
-          <strong>{cards.main.name}</strong>
-          <span>{cards.main.role}</span>
-          <div className="match-meter">
-            <span className="match-meter-fill"></span>
-          </div>
-          <em className="match-label">{cards.main.label}</em>
-        </div>
-
-        <div className="verified">
-          ✓
-        </div>
-
-      </div>
-
-      {/* =================================================
-          TOP EMPLOYEE
-          ================================================= */}
-
-      <div className="talent-card talent-card-top">
-
-        <div className="employee-photo-wrap">
-          <NetworkAvatar
-            photo={employee1}
-            logo={cards.top.logo}
-            className="employee-photo"
-          />
-        </div>
-
-        <div className="talent-details talent-details-compact">
-          <strong>{cards.top.name}</strong>
-          <span>{cards.top.role}</span>
-        </div>
-
-      </div>
-
-      {/* =================================================
-          LEFT EMPLOYEE
-          ================================================= */}
-
-      <div className="talent-card talent-card-left">
-
-        <div className="employee-photo-wrap">
-          <NetworkAvatar
-            photo={employee3}
-            logo={cards.left.logo}
-            className="employee-photo"
-          />
-        </div>
-
-        <div className="talent-details talent-details-compact">
-          <strong>{cards.left.name}</strong>
-          <span>{cards.left.role}</span>
-        </div>
-
-      </div>
-
-      {/* =================================================
-          LOCATION ICON
-          ================================================= */}
-
-      <div className="talent-icon talent-location">
-
-        <svg viewBox="0 0 24 24">
-          <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" />
-          <circle
-            cx="12"
-            cy="10"
-            r="2.5"
-          />
-        </svg>
-
-      </div>
-
-      <div className="talent-icon talent-people">
-        <svg viewBox="0 0 24 24">
-          <circle cx="9" cy="8" r="3" />
-          <circle cx="17" cy="9" r="2.5" />
-          <path d="M3.5 19c.4-3.3 2.2-5 5.5-5s5.1 1.7 5.5 5M15 14.5c2.8 0 4.4 1.4 4.8 4.5" />
-        </svg>
-      </div>
-
-      {/* =================================================
-          EMAIL ICON
-          ================================================= */}
-
-      <div className="talent-icon talent-mail">
-
-        <svg viewBox="0 0 24 24">
-          <rect
-            x="3"
-            y="5"
-            width="18"
-            height="14"
-            rx="2"
-          />
-
-          <path d="m4 7 8 6 8-6" />
-        </svg>
-
-      </div>
-
-      {/* =================================================
-          WORK ICON
-          ================================================= */}
-
-      <div className="talent-icon talent-work">
-
-        <svg viewBox="0 0 24 24">
-          <rect
-            x="3"
-            y="7"
-            width="18"
-            height="13"
-            rx="2"
-          />
-
-          <path d="M8 7V4h8v3M3 12h18" />
-        </svg>
-
-      </div>
-
-    </div>
   )
 }
 
@@ -1607,14 +1531,32 @@ const SCAN_COMPANIES = [
   { name: 'Shopwise', type: 'E-commerce', icon: 'shop' },
 ]
 
-const SCAN_ROWS = [0, 3, 6, 9, 2].map((start, index) => ({
-  key: index,
-  reverse: index % 2 === 1,
-  duration: 62 + index * 7,
-  items: Array.from({ length: 8 }, (_, step) =>
-    SCAN_COMPANIES[(start + step) % SCAN_COMPANIES.length],
-  ),
-}))
+const SCAN_CANDIDATES = [
+  { name: 'Arjun Mehta', type: 'Sales Manager', icon: 'sales', photo: avatarArjun },
+  { name: 'Priya Nair', type: 'Product Lead', icon: 'product', photo: avatarPriya },
+  { name: 'Meera Iyer', type: 'HR Director', icon: 'people', photo: avatarMeera },
+  { name: 'Rahul Verma', type: 'Full Stack Developer', icon: 'code', photo: avatarRahul },
+  { name: 'Ananya Rao', type: 'UX Designer', icon: 'design', photo: avatarAnanya },
+  { name: 'Karthik Raj', type: 'Data Scientist', icon: 'data', photo: avatarKarthik },
+  { name: 'Sneha Kapoor', type: 'Marketing Manager', icon: 'marketing', photo: avatarSneha },
+  { name: 'Vikram Shah', type: 'Account Executive', icon: 'sales', photo: avatarVikram },
+  { name: 'Divya Menon', type: 'Talent Recruiter', icon: 'people', photo: avatarDivya },
+  { name: 'Rohan Das', type: 'DevOps Engineer', icon: 'code', photo: avatarRohan },
+  { name: 'Neha Joshi', type: 'Business Analyst', icon: 'data', photo: avatarNeha },
+  { name: 'Aditya Kulkarni', type: 'Product Designer', icon: 'design', photo: avatarAditya },
+]
+
+function buildScanRows(items) {
+  return [0, 3, 6, 9, 2].map((start, index) => ({
+    key: index,
+    reverse: index % 2 === 1,
+    duration: 62 + index * 7,
+    items: Array.from({ length: 8 }, (_, step) => items[(start + step) % items.length]),
+  }))
+}
+
+const SCAN_ROWS = buildScanRows(SCAN_COMPANIES)
+const CANDIDATE_SCAN_ROWS = buildScanRows(SCAN_CANDIDATES)
 
 const SCAN_ICON_LOGOS = {
   growth: companyGrowthLogo,
@@ -1644,10 +1586,35 @@ function ScanIcon({ icon }) {
   )
 }
 
-function ScanLayer({ className }) {
+const CANDIDATE_ICON_PATHS = {
+  sales: ['M4 19h16', 'M6 15l4-4 3 3 5-6', 'M14 8h4v4'],
+  product: ['M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z', 'M4 7.5 12 12l8-4.5', 'M12 12v9'],
+  people: ['M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z', 'M3.5 19c.4-3.3 2.2-5 5.5-5s5.1 1.7 5.5 5', 'M16 11a2.5 2.5 0 1 0 0-5', 'M17 14.5c2.4.3 3.6 1.8 4 4.5'],
+  code: ['m8 8-4 4 4 4', 'm16 8 4 4-4 4', 'm13.5 5-3 14'],
+  design: ['M12 3a9 9 0 1 0 0 18c1.1 0 1.7-.8 1.7-1.7 0-1.3-1.2-1.6-1.2-2.8 0-.9.7-1.5 1.7-1.5H17a4 4 0 0 0 4-4c0-4.4-4-8-9-8Z', 'M7.5 11.5h.01', 'M10 7.5h.01', 'M15 7.5h.01'],
+  data: ['M4 20V10', 'M10 20V4', 'M16 20v-7', 'M21 20H3'],
+  marketing: ['M3 11v3l11 5V6L3 11Z', 'M14 9.5c2 .3 3 1.4 3 3s-1 2.7-3 3', 'M6 13.5 7 19h3l-1-4.2'],
+}
+
+function CandidateScanIcon({ icon, item }) {
+  return (
+    <>
+      <img className="scan-employee-photo" src={item.photo} alt="" />
+      <span className="scan-role-badge">
+        <svg viewBox="0 0 24 24">
+          {(CANDIDATE_ICON_PATHS[icon] ?? CANDIDATE_ICON_PATHS.people).map((path) => (
+            <path d={path} key={path} />
+          ))}
+        </svg>
+      </span>
+    </>
+  )
+}
+
+function ScanLayer({ className, rows = SCAN_ROWS, Icon = ScanIcon }) {
   return (
     <div className={`scan-layer ${className}`}>
-      {SCAN_ROWS.map((row) => (
+      {rows.map((row) => (
         <div className="scan-row" key={row.key}>
           <div
             className={`scan-track${row.reverse ? ' is-reverse' : ''}`}
@@ -1660,7 +1627,7 @@ function ScanLayer({ className }) {
                 key={`${company.name}-${index}`}
               >
                 <span className="scan-chip-icon">
-                  <ScanIcon icon={company.icon} />
+                  <Icon icon={company.icon} item={company} />
                 </span>
                 <span className="scan-chip-text">
                   <strong>{company.name}</strong>
@@ -1683,6 +1650,19 @@ function CompanyScan() {
 
       <div className="scan-lens">
         <span className="scan-pill">96% match found</span>
+      </div>
+    </div>
+  )
+}
+
+function CandidateScan() {
+  return (
+    <div className="company-scan candidate-scan" aria-hidden="true">
+      <ScanLayer className="scan-base" rows={CANDIDATE_SCAN_ROWS} Icon={CandidateScanIcon} />
+      <ScanLayer className="scan-lit" rows={CANDIDATE_SCAN_ROWS} Icon={CandidateScanIcon} />
+
+      <div className="scan-lens">
+        <span className="scan-pill">98% profile match</span>
       </div>
     </div>
   )
@@ -3559,6 +3539,11 @@ function App() {
       : '—',
   }), [searchHistory])
 
+  const recentCompanies = useMemo(
+    () => searchHistory.map((entry) => normalizeSearchTerm(entry.company)).filter(Boolean),
+    [searchHistory],
+  )
+
   async function handleCopyQuery() {
 
     try {
@@ -4044,9 +4029,9 @@ function App() {
 
           {/* RIGHT EMPLOYEE ANIMATION */}
 
-          <div className="hero-visual">
+          <div className="hero-visual company-hero-visual">
 
-            <CandidateNetwork />
+            <CandidateScan />
 
             <p className="hero-tagline">
               BETTER TALENT.
@@ -4295,12 +4280,13 @@ function App() {
 
               </span>
 
-              <input
+              <CompanyInput
                 name="company"
-                type="text"
                 placeholder="e.g. Infosys, Flipkart"
                 value={criteria.company}
+                recentCompanies={recentCompanies}
                 onChange={handleInputChange}
+                onSelect={(company) => handleListChange('company', company)}
               />
 
               <span className="tag-field-hint">

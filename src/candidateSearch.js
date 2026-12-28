@@ -868,12 +868,19 @@ export function buildSearchPlan({
   return withPortalQueries(plan, selectedSources)
 }
 
-export const MIN_PROFILE_TARGET = 500
+export const MIN_PROFILE_TARGET = 1000
 
 const RELATED_TITLE_PREFIXES = ['senior', 'lead', 'associate', 'assistant', 'regional', 'area', 'junior', 'principal']
 const RELATED_CITIES = [
   'bangalore', 'hyderabad', 'mumbai', 'pune', 'chennai', 'delhi', 'gurgaon', 'noida', 'kolkata', 'ahmedabad',
 ]
+const MORE_RELATED_CITIES = [
+  'jaipur', 'kochi', 'coimbatore', 'indore', 'chandigarh', 'lucknow', 'nagpur', 'vadodara', 'bhubaneswar',
+  'thiruvananthapuram', 'visakhapatnam', 'mysore', 'surat', 'navi mumbai', 'thane',
+]
+const FAMILY_CITY_COUNT = 6
+const FAMILY_CITY_TITLES = 10
+const MAX_RELATED_QUERIES = 150
 
 /** Broader searches used only when the exact searches return fewer than MIN_PROFILE_TARGET profiles. */
 function buildRelatedQueries(requirements, existingQueries) {
@@ -889,6 +896,9 @@ function buildRelatedQueries(requirements, existingQueries) {
     ...RELATED_TITLE_PREFIXES.map((prefix) => `${prefix} ${baseTitle}`),
   ]).filter((variant) => variant.toLowerCase() !== title.toLowerCase())
   const otherCities = RELATED_CITIES.filter((city) => !aliases.includes(city))
+  const familyTitles = getRoleFamily(baseTitle).titles
+    .filter((variant) => variant.toLowerCase() !== title.toLowerCase())
+  const familyCities = uniqueValues([...aliases.slice(0, 1), ...RELATED_CITIES]).slice(0, FAMILY_CITY_COUNT)
 
   const queries = [
     ...(requirements.company
@@ -906,9 +916,22 @@ function buildRelatedQueries(requirements, existingQueries) {
       : []),
     joinQuery([PROFILE_SITE, quote(title), ...extra]),
     joinQuery([PROFILE_SITE, title, ...extra]),
+    // Wider searches, reached only while the total is still under MIN_PROFILE_TARGET.
+    ...(requirements.company
+      ? familyTitles.map((variant) => joinQuery([PROFILE_SITE, quote(variant), locationClause, ...extra]))
+      : []),
+    ...[...RELATED_CITIES, ...MORE_RELATED_CITIES]
+      .filter((city) => !aliases.includes(city))
+      .map((city) => joinQuery([PROFILE_SITE, quote(title), quote(city), ...extra])),
+    ...familyTitles.slice(0, FAMILY_CITY_TITLES).flatMap((variant) => (
+      familyCities.map((city) => joinQuery([PROFILE_SITE, quote(variant), quote(city), ...extra]))
+    )),
+    ...familyTitles.map((variant) => joinQuery([PROFILE_SITE, quote(variant), quote('india'), ...extra])),
   ]
   const existing = new Set((existingQueries ?? []).map((query) => query.toLowerCase()))
-  return uniqueValues(queries.filter(Boolean)).filter((query) => !existing.has(query.toLowerCase()))
+  return uniqueValues(queries.filter(Boolean))
+    .filter((query) => !existing.has(query.toLowerCase()))
+    .slice(0, MAX_RELATED_QUERIES)
 }
 
 function withPortalQueries(plan, selectedSources) {

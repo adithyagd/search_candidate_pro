@@ -1549,6 +1549,11 @@ a {
   position: relative;
 }
 
+.company-input {
+  position: relative;
+  display: block;
+}
+
 .tag-suggestions {
   position: absolute;
   top: calc(100% + 6px);
@@ -4324,6 +4329,83 @@ a {
 
 .scan-chip[data-icon="shop"] .scan-chip-icon {
   background: #ef6f9b;
+}
+
+/* Candidate cards: employee photo with a small role badge */
+.candidate-scan .scan-chip-icon {
+  position: relative;
+
+  width: 40px;
+  height: 40px;
+
+  overflow: visible;
+
+  border-radius: 50%;
+}
+
+.candidate-scan .scan-chip-icon .scan-employee-photo {
+  width: 100%;
+  height: 100%;
+
+  padding: 3px 3px 0;
+
+  border: 2px solid #fff;
+  border-radius: 50%;
+
+  background: linear-gradient(160deg, #eef2ff, #dbeafe);
+
+  object-fit: contain;
+  object-position: center bottom;
+
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.14);
+}
+
+.scan-role-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+
+  display: grid;
+  place-items: center;
+
+  width: 18px;
+  height: 18px;
+
+  border: 2px solid #fff;
+  border-radius: 50%;
+
+  background: #f59e0b;
+}
+
+.candidate-scan .scan-role-badge svg {
+  width: 10px;
+  height: 10px;
+
+  stroke-width: 2.6;
+}
+
+.scan-chip[data-icon="product"] .scan-role-badge {
+  background: #8b5cf6;
+}
+
+.scan-chip[data-icon="people"] .scan-role-badge {
+  background: #ec4899;
+}
+
+.scan-chip[data-icon="code"] .scan-role-badge {
+  background: #3b82f6;
+}
+
+.scan-chip[data-icon="design"] .scan-role-badge {
+  background: #14b8a6;
+}
+
+.scan-chip[data-icon="data"] .scan-role-badge {
+  background: #10b981;
+}
+
+.scan-chip[data-icon="marketing"] .scan-role-badge {
+  background: #f97316;
 }
 
 .scan-chip-text {

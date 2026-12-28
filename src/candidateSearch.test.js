@@ -55,6 +55,17 @@ test('related queries widen a company search only after the exact queries', () =
   assert.ok(plan.relatedQueries.some((query) => query.includes('"senior sales manager"')))
 })
 
+test('related queries reach far enough for a 1000 profile target, closest first', () => {
+  const plan = buildSearchPlan({ generalQuery: 'sales managers from keka' })
+  const related = plan.relatedQueries
+  assert.ok(related.length >= 80)
+  assert.equal(new Set(related.map((query) => query.toLowerCase())).size, related.length)
+  const sameTitle = related.indexOf('site:linkedin.com/in "sales manager" "bangalore"')
+  const smallerCity = related.indexOf('site:linkedin.com/in "sales manager" "jaipur"')
+  const otherRoleCity = related.indexOf('site:linkedin.com/in "account executive" "bangalore"')
+  assert.ok(sameTitle >= 0 && smallerCity > sameTitle && otherRoleCity > smallerCity)
+})
+
 test('a company search covers every sales title in the team', () => {
   const plan = buildSearchPlan({ generalQuery: 'sales mans from keka' })
   for (const title of ['account executive', 'business development manager', 'inside sales', 'key account manager']) {
